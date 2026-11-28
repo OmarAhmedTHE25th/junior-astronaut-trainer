@@ -251,6 +251,17 @@ export default function HUD({ onOpenMenu, onOpenFacts }: HUDProps) {
   const cartridge = getPlanetCartridge(state.planetId || 'mars');
   const isMars = (state.planetId || 'mars') === 'mars';
 
+  // Eagerly connect binary telemetry WebSocket on game mount so it suppresses
+  // redundant HTTP polling from Sol 1 even before the Systems drawer is opened.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const isLocalhost =
+      window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+    if (process.env.NEXT_PUBLIC_ENGINE_WS_URL || isLocalhost) {
+      getBinaryTelemetryClient().connect();
+    }
+  }, []);
+
   // Poll Squad Standings if in Squad Race with in-flight deduplication and visibility pausing
   useEffect(() => {
     if (!state.squadCode) return;
