@@ -346,6 +346,76 @@ void test_uart_led_and_pg_sink() {
     ::unlink(spool.c_str());
 }
 
+// 9. Verify G1-G2 Stochastic Jitter Delivery Queue in EpollReactor
+void test_epoll_g2_jitter_delivery() {
+    jamt::SoAWorld world(8, 0x5678U);
+    world.init_astronauts(8, 0);
+
+    jamt::DonkiChaosEngine chaos("../src/data/donki-events.json");
+    chaos.set_storm_level(2); // G2 moderate storm -> 15-40ms stochastic jitter
+
+    jamt::EpollReactor reactor(0, world, chaos);
+    CHECK(reactor.start(-1));
+    const uint16_t port = reactor.bound_port();
+    CHECK(port > 0);
+
+    const int sfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(sfd >= 0);
+
+    timeval tv{};
+    tv.tv_sec = 1;
+    (void)::setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    CHECK(::connect(sfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    const std::string upgrade =
+        "GET / HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+    CHECK(::send(sfd, upgrade.data(), upgrade.size(), 0) == static_cast<ssize_t>(upgrade.size()));
+
+    char resp_buf[512]{};
+    CHECK(::recv(sfd, resp_buf, sizeof(resp_buf) - 1, 0) > 0);
+
+    // Broadcast 12 frames under G2 (50% jitter probability) and verify all arrive cleanly
+    for (uint32_t s = 1; s <= 12; ++s) {
+        auto frame = world.snapshot_frame(0, monotonic_raw_ns(), s);
+        reactor.broadcast_telemetry(frame);
+    }
+
+    // Receive at least 1 complete WebSocket binary frame (2-byte header + 16B PacketHeader + 64B payload = 82 bytes)
+    std::vector<std::byte> rx;
+    std::byte tmp[1024];
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+    while (rx.size() < 82U * 12U && std::chrono::steady_clock::now() < deadline) {
+        const ssize_t n = ::recv(sfd, tmp, sizeof(tmp), 0);
+        if (n > 0) {
+            rx.insert(rx.end(), tmp, tmp + n);
+        } else {
+            break;
+        }
+    }
+    CHECK(rx.size() >= 82U * 12U);
+
+    // Verify first parsed frame decodes cleanly with valid CRC32C
+    auto parsed = jamt::parse_ws_frame(rx);
+    CHECK(parsed.has_value());
+    CHECK(parsed->payload.size() == sizeof(jamt::PacketHeader) + sizeof(jamt::AstronautTelemetryFrame));
+    jamt::AstronautTelemetryFrame decoded{};
+    std::memcpy(&decoded, parsed->payload.data() + sizeof(jamt::PacketHeader), sizeof(decoded));
+    CHECK(jamt::verify_telemetry_frame(decoded));
+
+    ::close(sfd);
+    reactor.stop();
+}
+
 } // namespace
 
 int main() {
@@ -361,6 +431,7 @@ int main() {
     RUN_TEST(test_wal_sigkill_crash_recovery);
     RUN_TEST(test_epoll_ws_and_seu_nack_recovery);
     RUN_TEST(test_uart_led_and_pg_sink);
+    RUN_TEST(test_epoll_g2_jitter_delivery);
 
     std::printf("----------------------------------------------------------------\n");
     std::printf("  Results: %d passed, %d failed\n", g_passed, g_failed);
