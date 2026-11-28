@@ -1,44 +1,44 @@
 import { NextResponse } from 'next/server';
 import { executePurchase, executeStorePurchase } from '@/lib/marketplace';
+import { getOrCreateSession, attachSessionCookie } from '@/lib/session';
 
 export async function POST(request: Request) {
   try {
+    const session = getOrCreateSession(request);
     const body = await request.json();
-    const { buyerId, buyerName, listingId, itemSlug, quantityToBuy, quantity } = body;
+    const { buyerName, listingId, itemSlug, quantityToBuy, quantity } = body;
     const finalQty = Number(quantityToBuy || quantity || 1);
 
-    // Direct Supply Store purchase
+    // Direct Supply Store purchase (always charged, never free grant)
     if (itemSlug) {
-      if (!buyerId) {
-        return NextResponse.json(
-          { success: false, error: 'buyerId is required for store purchase' },
-          { status: 400 }
-        );
-      }
       const result = await executeStorePurchase({
-        playerId: buyerId,
+        playerId: session.playerId,
         itemSlug,
         quantity: finalQty,
+        isGrant: false,
       });
-      return NextResponse.json(result);
+      return attachSessionCookie(NextResponse.json(result), session);
     }
 
     // Peer-to-peer listing purchase
-    if (!buyerId || !listingId || !finalQty) {
-      return NextResponse.json(
-        { success: false, error: 'buyerId, listingId, and quantityToBuy are required' },
-        { status: 400 }
+    if (!listingId || !finalQty) {
+      return attachSessionCookie(
+        NextResponse.json(
+          { success: false, error: 'listingId and quantityToBuy are required' },
+          { status: 400 }
+        ),
+        session
       );
     }
 
     const result = await executePurchase({
-      buyerId,
-      buyerName: buyerName || 'Cadet Buyer',
+      buyerId: session.playerId,
+      buyerName: typeof buyerName === 'string' && buyerName.trim() ? buyerName.trim().slice(0, 24) : session.publicHandle,
       listingId,
       quantityToBuy: finalQty,
     });
 
-    return NextResponse.json({ success: true, ...result });
+    return attachSessionCookie(NextResponse.json({ success: true, ...result }), session);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Purchase failed';
     return NextResponse.json({ success: false, error: message }, { status: 400 });

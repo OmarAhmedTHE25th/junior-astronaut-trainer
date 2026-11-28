@@ -15,6 +15,7 @@ import {
   rewardPlayerCredits,
   deductPlayerCredits,
 } from '@/lib/marketplace';
+import { getOrCreateSession, attachSessionCookie } from '@/lib/session';
 
 const COMMON_POOL = ['oxygen-canister', 'fuel-cell', 'hydroponic-rations'];
 const RARE_POOL = ['rad-shielding', 'hull-plating', 'telemetry-decoy'];
@@ -22,41 +23,46 @@ const LEGENDARY_POOL = ['solar-concentrator', 'emergency-scrubber'];
 
 export async function POST(request: Request) {
   try {
+    const session = getOrCreateSession(request);
+    const playerId = session.playerId;
     const body = await request.json();
     const {
-      playerId,
       crateSlug,
       pityCount = 0,
       isDailyFree = false,
-      isFiveStarGeneral = false,
     } = body as {
-      playerId?: string;
       crateSlug?: CrateTierSlug;
       pityCount?: number;
       isDailyFree?: boolean;
-      isFiveStarGeneral?: boolean;
     };
 
-    if (!playerId || !crateSlug) {
-      return NextResponse.json(
-        { success: false, error: 'playerId and crateSlug are required' },
-        { status: 400 }
+    if (!crateSlug) {
+      return attachSessionCookie(
+        NextResponse.json(
+          { success: false, error: 'crateSlug is required' },
+          { status: 400 }
+        ),
+        session
       );
     }
 
     const crateDef = CRATE_TIERS[crateSlug];
     if (!crateDef) {
-      return NextResponse.json(
-        { success: false, error: `Invalid crate tier: ${crateSlug}` },
-        { status: 400 }
+      return attachSessionCookie(
+        NextResponse.json(
+          { success: false, error: `Invalid crate tier: ${crateSlug}` },
+          { status: 400 }
+        ),
+        session
       );
     }
 
-    // Check Daily Free validity
-    const isFreeClaim = isDailyFree && crateSlug === 'sovereign' && isFiveStarGeneral;
-
-    // Check & deduct Mars Credits if not free
+    // Always read authoritative VIP status from DB, never from client request body
     let currentWallet = await getPlayerWallet(playerId);
+    const isFiveStarGeneral = Boolean(currentWallet.isFiveStarGeneral);
+
+    // Check Daily Free validity
+    const isFreeClaim = Boolean(isDailyFree) && crateSlug === 'sovereign' && isFiveStarGeneral;
     const crateCost = isFreeClaim ? 0 : crateDef.costMC;
 
     if (crateCost > 0) {

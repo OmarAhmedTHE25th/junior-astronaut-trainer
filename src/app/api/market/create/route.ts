@@ -1,29 +1,34 @@
 import { NextResponse } from 'next/server';
 import { createListing } from '@/lib/marketplace';
+import { getOrCreateSession, attachSessionCookie } from '@/lib/session';
 
 export async function POST(request: Request) {
   try {
+    const session = getOrCreateSession(request);
     const body = await request.json();
-    const { sellerId, sellerName, sellerAvatar, itemSlug, quantity, unitPrice, durationHours } = body;
+    const { sellerName, sellerAvatar, itemSlug, quantity, unitPrice, durationHours } = body;
 
-    if (!sellerId || !itemSlug || !quantity || !unitPrice) {
-      return NextResponse.json(
-        { success: false, error: 'sellerId, itemSlug, quantity, and unitPrice are required' },
-        { status: 400 }
+    if (!itemSlug || !quantity || !unitPrice) {
+      return attachSessionCookie(
+        NextResponse.json(
+          { success: false, error: 'itemSlug, quantity, and unitPrice are required' },
+          { status: 400 }
+        ),
+        session
       );
     }
 
     const listing = await createListing({
-      sellerId,
-      sellerName: sellerName || 'Martian Trader',
-      sellerAvatar: sellerAvatar || '👨‍🚀',
+      sellerId: session.playerId,
+      sellerName: typeof sellerName === 'string' && sellerName.trim() ? sellerName.trim().slice(0, 24) : session.publicHandle,
+      sellerAvatar: typeof sellerAvatar === 'string' ? sellerAvatar.slice(0, 8) : '👨‍🚀',
       itemSlug,
       quantity: Number(quantity),
       unitPrice: Number(unitPrice),
       durationHours: durationHours ? Number(durationHours) : 48,
     });
 
-    return NextResponse.json({ success: true, listing });
+    return attachSessionCookie(NextResponse.json({ success: true, listing }), session);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to create market listing';
     return NextResponse.json({ success: false, error: message }, { status: 400 });
