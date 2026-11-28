@@ -1,21 +1,15 @@
 import { NextResponse } from 'next/server';
 import { redeemPromoCode } from '@/lib/marketplace';
+import { getOrCreateSession, attachSessionCookie } from '@/lib/session';
 
 export async function POST(request: Request) {
   try {
+    const session = getOrCreateSession(request);
     const body = await request.json();
-    const { playerId, code = '' } = body;
+    const { code = '' } = body as { code?: string };
 
-    if (!playerId || playerId === 'cadet-nova-01') {
-      return NextResponse.json(
-        { success: false, error: 'A valid persistent playerId is required to redeem promo codes' },
-        { status: 400 }
-      );
-    }
-
-    const result = await redeemPromoCode(playerId, code);
-
-    return NextResponse.json(result);
+    const result = await redeemPromoCode(session.playerId, code);
+    return attachSessionCookie(NextResponse.json(result), session);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Error redeeming promo code';
     return NextResponse.json({ success: false, error: message }, { status: 400 });

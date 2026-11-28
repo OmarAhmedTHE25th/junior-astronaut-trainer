@@ -1,27 +1,46 @@
 import { NextResponse } from 'next/server';
 import { executeStorePurchase } from '@/lib/marketplace';
+import { getOrCreateSession, attachSessionCookie } from '@/lib/session';
 
 export async function POST(request: Request) {
   try {
+    const session = getOrCreateSession(request);
     const body = await request.json();
-    const { playerId, buyerId, itemSlug, quantity, isGrant } = body;
-    const finalPlayerId = playerId || buyerId;
+    const { itemSlug, quantity } = body as {
+      itemSlug?: string;
+      quantity?: number;
+      isGrant?: unknown;
+    };
 
-    if (!finalPlayerId || !itemSlug || !quantity) {
-      return NextResponse.json(
-        { success: false, error: 'playerId, itemSlug, and quantity are required' },
-        { status: 400 }
+    // Explicitly reject any client attempting to pass isGrant
+    if ('isGrant' in body && body.isGrant) {
+      return attachSessionCookie(
+        NextResponse.json(
+          { success: false, error: 'Free grants are not permitted via store-buy' },
+          { status: 403 }
+        ),
+        session
+      );
+    }
+
+    if (!itemSlug || !quantity) {
+      return attachSessionCookie(
+        NextResponse.json(
+          { success: false, error: 'itemSlug and quantity are required' },
+          { status: 400 }
+        ),
+        session
       );
     }
 
     const result = await executeStorePurchase({
-      playerId: finalPlayerId,
+      playerId: session.playerId,
       itemSlug,
       quantity: Number(quantity),
-      isGrant: Boolean(isGrant),
+      isGrant: false,
     });
 
-    return NextResponse.json(result);
+    return attachSessionCookie(NextResponse.json(result), session);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Store purchase failed';
     return NextResponse.json({ success: false, error: message }, { status: 400 });

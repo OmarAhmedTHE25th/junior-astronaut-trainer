@@ -1,27 +1,31 @@
 import { NextResponse } from 'next/server';
-import { ensurePlayerWallet, getPlayerInventory, setPlayerVipStatus } from '@/lib/marketplace';
+import { ensurePlayerWallet, getPlayerInventory } from '@/lib/marketplace';
+import { getOrCreateSession, attachSessionCookie } from '@/lib/session';
 
 export async function GET(request: Request) {
   try {
-    const { searchParams } = new URL(request.url);
-    const playerId = searchParams.get('playerId') || searchParams.get('cadetId');
-
-    if (!playerId) {
-      return NextResponse.json({ success: false, error: 'playerId or cadetId is required' }, { status: 400 });
-    }
+    const session = getOrCreateSession(request);
 
     const [wallet, inventory] = await Promise.all([
-      ensurePlayerWallet(playerId),
-      getPlayerInventory(playerId),
+      ensurePlayerWallet(session.playerId),
+      getPlayerInventory(session.playerId),
     ]);
 
-    return NextResponse.json({
-      success: true,
-      wallet,
-      creditsBalance: wallet.creditsBalance,
-      isFiveStarGeneral: Boolean(wallet.isFiveStarGeneral),
-      inventory,
-    });
+    return attachSessionCookie(
+      NextResponse.json({
+        success: true,
+        wallet: {
+          creditsBalance: wallet.creditsBalance,
+          isFiveStarGeneral: Boolean(wallet.isFiveStarGeneral),
+          updatedAt: wallet.updatedAt,
+          publicHandle: session.publicHandle,
+        },
+        creditsBalance: wallet.creditsBalance,
+        isFiveStarGeneral: Boolean(wallet.isFiveStarGeneral),
+        inventory,
+      }),
+      session
+    );
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Failed to get wallet & inventory';
     return NextResponse.json({ success: false, error: message }, { status: 500 });
@@ -30,32 +34,37 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
-    const { playerId, isFiveStarGeneral } = body;
+    const session = getOrCreateSession(request);
+    const body = await request.json().catch(() => ({}));
 
-    if (!playerId) {
-      return NextResponse.json({ success: false, error: 'playerId is required' }, { status: 400 });
+    // Client-side VIP toggles are strictly forbidden; VIP is granted only via verified Stripe webhooks
+    if ('isFiveStarGeneral' in body) {
+      return attachSessionCookie(
+        NextResponse.json(
+          { success: false, error: 'VIP status cannot be modified directly by clients' },
+          { status: 403 }
+        ),
+        session
+      );
     }
 
-    if (typeof isFiveStarGeneral === 'boolean') {
-      const wallet = await setPlayerVipStatus(playerId, isFiveStarGeneral);
-      return NextResponse.json({
+    const wallet = await ensurePlayerWallet(session.playerId);
+    return attachSessionCookie(
+      NextResponse.json({
         success: true,
-        wallet,
+        wallet: {
+          creditsBalance: wallet.creditsBalance,
+          isFiveStarGeneral: Boolean(wallet.isFiveStarGeneral),
+          updatedAt: wallet.updatedAt,
+          publicHandle: session.publicHandle,
+        },
         creditsBalance: wallet.creditsBalance,
         isFiveStarGeneral: Boolean(wallet.isFiveStarGeneral),
-      });
-    }
-
-    const wallet = await ensurePlayerWallet(playerId);
-    return NextResponse.json({
-      success: true,
-      wallet,
-      creditsBalance: wallet.creditsBalance,
-      isFiveStarGeneral: Boolean(wallet.isFiveStarGeneral),
-    });
+      }),
+      session
+    );
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Failed to update wallet';
+    const message = err instanceof Error ? err.message : 'Failed to read wallet';
     return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }
