@@ -8,6 +8,8 @@ import LiveTelemetryTicker from './LiveTelemetryTicker';
 
 const TelemetryChart = dynamic(() => import('./TelemetryChart'), { ssr: false });
 const SponsorAdModal = dynamic(() => import('./SponsorAdModal'), { ssr: false });
+const SystemsTelemetryDrawer = dynamic(() => import('./SystemsTelemetryDrawer'), { ssr: false });
+import { getBinaryTelemetryClient } from '@/lib/binaryTelemetryClient';
 import { useGame, useMissionTimer } from './GameProvider';
 import { useSound } from '@/lib/sound';
 import { useProfile } from '@/lib/profile';
@@ -227,6 +229,7 @@ export default function HUD({ onOpenMenu, onOpenFacts }: HUDProps) {
   const { state: bpState } = useBattlePass();
   const { isMuted, toggleSound, playClick, playWarning } = useSound();
   const [isTelemetryOpen, setIsTelemetryOpen] = useState(false);
+  const [isSystemsDrawerOpen, setIsSystemsDrawerOpen] = useState(false);
   const [isSponsorModalOpen, setIsSponsorModalOpen] = useState(false);
   const [squadCadets, setSquadCadets] = useState<SquadCadetState[]>([]);
   const prevLowRef = useRef<boolean>(false);
@@ -257,6 +260,7 @@ export default function HUD({ onOpenMenu, onOpenFacts }: HUDProps) {
 
     const fetchSquad = async () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (getBinaryTelemetryClient().isConnected()) return;
       if (inFlight) return;
       inFlight = true;
       try {
@@ -660,6 +664,29 @@ export default function HUD({ onOpenMenu, onOpenFacts }: HUDProps) {
             </button>
           )}
 
+          {/* Systems Engine Diagnostics Drawer Toggle (All Worlds) */}
+          <button
+            onClick={() => {
+              playClick();
+              setIsSystemsDrawerOpen((prev) => !prev);
+            }}
+            title="Toggle C++20 jamt-engine Kernel & Binary Telemetry Drawer"
+            aria-label="Toggle Systems Telemetry Drawer"
+            aria-expanded={isSystemsDrawerOpen}
+            className={`
+              px-2 py-1 rounded-lg border font-mono font-bold text-xs shadow-sm transition-all
+              hover:scale-105 active:scale-95 cursor-pointer min-h-[34px] flex items-center gap-1
+              ${
+                isSystemsDrawerOpen
+                  ? 'bg-cyan-500/25 border-cyan-300 text-cyan-200 shadow-cyan-500/20'
+                  : 'bg-[#1a1f3d] border-white/10 hover:border-cyan-400 text-cyan-300'
+              }
+            `}
+          >
+            <span>⚙️</span>
+            <span className="hidden lg:inline text-[11px]">Systems</span>
+          </button>
+
           {/* NASA Planetary Science Telemetry & Fun Facts Button */}
           {onOpenFacts && (
             <button
@@ -716,6 +743,12 @@ export default function HUD({ onOpenMenu, onOpenFacts }: HUDProps) {
           )}
         </div>
       </header>
+
+      {/* Collapsible C++20 jamt-engine Systems Telemetry Drawer */}
+      <SystemsTelemetryDrawer
+        isOpen={isSystemsDrawerOpen}
+        onClose={() => setIsSystemsDrawerOpen(false)}
+      />
 
     {/* Live Squad Standings Bar (Active during Squad Race) */}
     {state.squadCode && (
