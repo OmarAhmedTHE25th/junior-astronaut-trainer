@@ -24,6 +24,8 @@ interface MemoryMarketplaceState {
   listings: Map<string, MarketListing>;
   transactions: MarketTransaction[];
   redeemedPromoCodes: Set<string>; // playerId:normalizedCode
+  processedStripeEvents: Set<string>; // eventId or sessionId
+  rewardCooldowns: Map<string, number>; // playerId -> lastRewardTimestampMs
 }
 
 declare global {
@@ -41,10 +43,18 @@ function getMemoryStore(): MemoryMarketplaceState {
       listings: new Map(),
       transactions: [],
       redeemedPromoCodes: new Set(),
+      processedStripeEvents: new Set(),
+      rewardCooldowns: new Map(),
     };
   }
   if (!globalThis.__jat_market_store__.redeemedPromoCodes) {
     globalThis.__jat_market_store__.redeemedPromoCodes = new Set();
+  }
+  if (!globalThis.__jat_market_store__.processedStripeEvents) {
+    globalThis.__jat_market_store__.processedStripeEvents = new Set();
+  }
+  if (!globalThis.__jat_market_store__.rewardCooldowns) {
+    globalThis.__jat_market_store__.rewardCooldowns = new Map();
   }
   return globalThis.__jat_market_store__;
 }
@@ -160,6 +170,14 @@ export async function ensureMarketplaceSchema(sql: NeonQueryFunction<false, fals
             code TEXT NOT NULL,
             redeemed_at TIMESTAMPTZ DEFAULT NOW(),
             PRIMARY KEY (player_id, code)
+          );
+        `;
+
+        await sql`
+          CREATE TABLE IF NOT EXISTS processed_stripe_events (
+            event_id TEXT PRIMARY KEY,
+            session_id TEXT UNIQUE,
+            processed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
         `;
 
@@ -1084,8 +1102,106 @@ export async function deductPlayerCredits(
 }
 
 /**
+ * DB-backed Stripe webhook idempotency guard.
+ * Inserts (event_id, session_id) with UNIQUE constraints; returns true ONLY if
+ * this event/session has never been processed before.
+ */
+export async function recordStripeEventOnce(eventId: string, sessionId?: string | null): Promise<boolean> {
+  const cleanEventId = (eventId || '').trim();
+  const cleanSessionId = sessionId ? sessionId.trim() : null;
+  if (!cleanEventId) return false;
+
+  const sql = await getSqlClient();
+  if (sql) {
+    try {
+      const inserted = await sql`
+        INSERT INTO processed_stripe_events (event_id, session_id, processed_at)
+        VALUES (${cleanEventId}, ${cleanSessionId}, NOW())
+        ON CONFLICT DO NOTHING
+        RETURNING event_id;
+      `;
+      return Boolean(inserted && inserted.length > 0);
+    } catch (err) {
+      console.error('[Neon Wallet Error] Failed in recordStripeEventOnce:', err);
+      if (isNeonConfigured()) {
+        throw err;
+      }
+    }
+  }
+
+  if (isNeonConfigured()) {
+    throw new Error('[Neon Wallet Error] Cannot fall back to in-memory store when Neon is configured');
+  }
+
+  const mem = getMemoryStore();
+  if (mem.processedStripeEvents.has(cleanEventId)) return false;
+  if (cleanSessionId && mem.processedStripeEvents.has(`sess:${cleanSessionId}`)) return false;
+
+  mem.processedStripeEvents.add(cleanEventId);
+  if (cleanSessionId) {
+    mem.processedStripeEvents.add(`sess:${cleanSessionId}`);
+  }
+  return true;
+}
+
+/**
+ * Server-computed mission completion reward with hard caps and per-player cooldown.
+ * Never trusts client-provided credit totals.
+ */
+export async function computeAndAwardMissionReward(options: {
+  playerId: string;
+  planetId?: string;
+  victory?: boolean;
+  solsSurvived?: number;
+  score?: number;
+  cooldownMs?: number;
+}): Promise<{
+  success: boolean;
+  creditsAwarded: number;
+  newBalance: number;
+  error?: string;
+}> {
+  const {
+    playerId,
+    victory = false,
+    solsSurvived = 0,
+    score = 0,
+    cooldownMs = 15_000,
+  } = options;
+
+  const mem = getMemoryStore();
+  const now = Date.now();
+  const lastAt = mem.rewardCooldowns.get(playerId) || 0;
+  if (cooldownMs > 0 && now - lastAt < cooldownMs) {
+    return {
+      success: false,
+      creditsAwarded: 0,
+      newBalance: (await getPlayerWallet(playerId)).creditsBalance,
+      error: 'Reward cooldown active — wait before claiming another mission reward.',
+    };
+  }
+  mem.rewardCooldowns.set(playerId, now);
+
+  // Server-authoritative bounded reward formula (max 300 GC per mission)
+  const clampedSols = Math.max(0, Math.min(30, Math.floor(Number(solsSurvived) || 0)));
+  const clampedScore = Math.max(0, Math.min(5000, Math.floor(Number(score) || 0)));
+  const baseCredits = victory ? 120 : 35;
+  const solBonus = clampedSols * 3;
+  const scoreBonus = Math.floor(clampedScore * 0.04);
+  const creditsAwarded = Math.max(10, Math.min(300, baseCredits + solBonus + scoreBonus));
+
+  const walletRes = await rewardPlayerCredits(playerId, creditsAwarded);
+  return {
+    success: true,
+    creditsAwarded,
+    newBalance: walletRes.newBalance,
+  };
+}
+
+/**
  * 11. Execute Direct Supply Store Purchase (Colony Store Direct Stock)
- * Atomically deducts basePrice * quantity from player wallet and upserts into inventory.
+ * Atomically deducts basePrice * quantity from player wallet and upserts into inventory
+ * inside a single atomic PostgreSQL CTE transaction so debit and grant never diverge.
  */
 export async function executeStorePurchase(options: {
   playerId: string;
@@ -1101,8 +1217,8 @@ export async function executeStorePurchase(options: {
 }> {
   const { playerId, itemSlug, quantity, isGrant } = options;
 
-  if (quantity <= 0 || !Number.isInteger(quantity)) {
-    throw new Error('Purchase quantity must be a positive integer');
+  if (quantity <= 0 || !Number.isInteger(quantity) || quantity > 99) {
+    throw new Error('Purchase quantity must be an integer between 1 and 99');
   }
 
   const itemDef = CATALOG_ITEMS[itemSlug];
@@ -1115,28 +1231,48 @@ export async function executeStorePurchase(options: {
 
   if (sql) {
     try {
-      // 1. Ensure wallet exists and check balance
-      let currentWallet = await getPlayerWallet(playerId);
+      await ensurePlayerWallet(playerId);
+      const invId = `inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
       if (totalCost > 0) {
-        const updatedWallets = await sql`
-          UPDATE player_wallets
-          SET credits_balance = credits_balance - ${totalCost}, updated_at = NOW()
-          WHERE player_id = ${playerId} AND credits_balance >= ${totalCost}
-          RETURNING credits_balance;
+        // Single atomic PostgreSQL CTE: debit wallet AND upsert inventory in one statement.
+        // If balance is insufficient, debited produces 0 rows and inventory is untouched!
+        const rows = await sql`
+          WITH debited AS (
+            UPDATE player_wallets
+            SET credits_balance = credits_balance - ${totalCost}, updated_at = NOW()
+            WHERE player_id = ${playerId} AND credits_balance >= ${totalCost}
+            RETURNING player_id, credits_balance
+          ),
+          granted AS (
+            INSERT INTO player_inventory (id, player_id, item_slug, item_name, category, quantity)
+            SELECT ${invId}, debited.player_id, ${itemDef.slug}, ${itemDef.name}, ${itemDef.category}, ${quantity}
+            FROM debited
+            ON CONFLICT (player_id, item_slug)
+            DO UPDATE SET quantity = player_inventory.quantity + EXCLUDED.quantity
+            RETURNING quantity
+          )
+          SELECT debited.credits_balance, granted.quantity
+          FROM debited, granted;
         `;
 
-        if (!updatedWallets || updatedWallets.length === 0) {
-          currentWallet = await getPlayerWallet(playerId);
+        if (!rows || rows.length === 0) {
+          const currentWallet = await getPlayerWallet(playerId);
           throw new Error(
             `Insufficient Galaxy Coins: required ${totalCost} GC, available ${currentWallet.creditsBalance} GC`
           );
         }
-        currentWallet = { ...currentWallet, creditsBalance: updatedWallets[0].credits_balance };
+
+        return {
+          success: true,
+          remainingCredits: Number(rows[0].credits_balance),
+          newInventoryQuantity: Number(rows[0].quantity),
+          totalCost,
+          itemSlug,
+        };
       }
 
-      // 2. Upsert bought quantity into inventory
-      const invId = `inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      // Server-only internal grant (e.g., crate opening)
       const updatedInv = await sql`
         INSERT INTO player_inventory (id, player_id, item_slug, item_name, category, quantity)
         VALUES (${invId}, ${playerId}, ${itemDef.slug}, ${itemDef.name}, ${itemDef.category}, ${quantity})
@@ -1144,12 +1280,13 @@ export async function executeStorePurchase(options: {
         DO UPDATE SET quantity = player_inventory.quantity + EXCLUDED.quantity
         RETURNING quantity;
       `;
+      const currentWallet = await getPlayerWallet(playerId);
 
       return {
         success: true,
         remainingCredits: currentWallet.creditsBalance,
-        newInventoryQuantity: updatedInv[0].quantity,
-        totalCost,
+        newInventoryQuantity: Number(updatedInv[0].quantity),
+        totalCost: 0,
         itemSlug,
       };
     } catch (err) {
@@ -1302,8 +1439,8 @@ export async function executeRecycleItem(options: {
 }
 
 /**
- * Redeem promo codes, including DEVTEST26 God-Mode QA override.
- * Enforces one-time-per-player redemption.
+ * Redeem promo codes with atomic insert-first locking (unique primary key prevents
+ * parallel race double-redemption). DEVTEST26 has been removed from production.
  */
 export async function redeemPromoCode(playerId: string, rawCode: string) {
   const code = (rawCode || '').trim().toUpperCase();
@@ -1311,31 +1448,34 @@ export async function redeemPromoCode(playerId: string, rawCode: string) {
     throw new Error('Promo code is required');
   }
 
-  // Validate recognized promo code before checking or recording redemption
-  // so typos don't burn a player's redemption attempt.
-  const VALID_PROMO_CODES = ['DEVTEST26', 'MARS2026'];
-  if (!VALID_PROMO_CODES.includes(code)) {
+  const PROMO_REWARDS: Record<string, number> = {
+    MARS2026: 500,
+  };
+
+  if (!(code in PROMO_REWARDS)) {
     throw new Error(`Invalid or expired promo code: ${code}`);
   }
 
   const sql = await getSqlClient();
 
-  // Check if player has already redeemed this code
+  // Insert redemption row FIRST — Postgres PRIMARY KEY (player_id, code) guarantees
+  // only one winner even under parallel hammering.
   if (sql) {
     try {
-      const existing = await sql`
-        SELECT 1 FROM redeemed_promo_codes
-        WHERE player_id = ${playerId} AND code = ${code}
-        LIMIT 1;
+      const inserted = await sql`
+        INSERT INTO redeemed_promo_codes (player_id, code, redeemed_at)
+        VALUES (${playerId}, ${code}, NOW())
+        ON CONFLICT (player_id, code) DO NOTHING
+        RETURNING code;
       `;
-      if (existing && existing.length > 0) {
+      if (!inserted || inserted.length === 0) {
         return {
           success: false,
           error: 'Promo code already redeemed by this commander.',
         };
       }
     } catch (err) {
-      console.error('[Neon Wallet Error] Failed checking redeemed_promo_codes:', err);
+      console.error('[Neon Wallet Error] Failed inserting redeemed_promo_codes:', err);
       if (isNeonConfigured()) {
         throw err;
       }
@@ -1345,116 +1485,24 @@ export async function redeemPromoCode(playerId: string, rawCode: string) {
       throw new Error('[Neon Wallet Error] Cannot fall back to in-memory store when Neon is configured');
     }
     const mem = getMemoryStore();
-    if (mem.redeemedPromoCodes.has(`${playerId}:${code}`)) {
+    const key = `${playerId}:${code}`;
+    if (mem.redeemedPromoCodes.has(key)) {
       return {
         success: false,
         error: 'Promo code already redeemed by this commander.',
       };
     }
+    // Synchronously claim before any await to prevent parallel race in memory store
+    mem.redeemedPromoCodes.add(key);
   }
 
-  let result: {
-    success: boolean;
-    code: string;
-    creditsBalance: number;
-    isFiveStarGeneral?: boolean;
-    message: string;
+  const reward = PROMO_REWARDS[code];
+  const res = await rewardPlayerCredits(playerId, reward);
+
+  return {
+    success: true,
+    code,
+    creditsBalance: res.newBalance,
+    message: `Promo code redeemed! +${reward} Galaxy Coins added.`,
   };
-
-  if (code === 'DEVTEST26') {
-    if (sql) {
-      try {
-        // 1. Set 999,999 credits and VIP in Postgres
-        await sql`
-          INSERT INTO player_wallets (player_id, credits_balance, is_five_star_general, updated_at)
-          VALUES (${playerId}, 999999, TRUE, NOW())
-          ON CONFLICT (player_id)
-          DO UPDATE SET credits_balance = 999999, is_five_star_general = TRUE, updated_at = NOW();
-        `;
-
-        // 2. Grant 999 of all catalog items
-        for (const item of Object.values(CATALOG_ITEMS)) {
-          await sql`
-            INSERT INTO player_inventory (id, player_id, item_slug, item_name, category, quantity, metadata_json)
-            VALUES (${'inv_' + playerId + '_' + item.slug}, ${playerId}, ${item.slug}, ${item.name}, ${item.category}, 999, '{}'::jsonb)
-            ON CONFLICT (player_id, item_slug)
-            DO UPDATE SET quantity = 999;
-          `;
-        }
-      } catch (err) {
-        console.error('[Neon Wallet Error] Failed in redeemPromoCode DEVTEST26:', err);
-        if (isNeonConfigured()) {
-          throw err;
-        }
-      }
-    } else {
-      if (isNeonConfigured()) {
-        throw new Error('[Neon Wallet Error] Cannot fall back to in-memory store when Neon is configured');
-      }
-
-      const mem = getMemoryStore();
-      const wallet = await getPlayerWallet(playerId);
-      wallet.creditsBalance = 999999;
-      wallet.isFiveStarGeneral = true;
-      wallet.updatedAt = new Date().toISOString();
-
-      let pInv = mem.inventory.get(playerId);
-      if (!pInv) {
-        pInv = new Map();
-        mem.inventory.set(playerId, pInv);
-      }
-
-      for (const item of Object.values(CATALOG_ITEMS)) {
-        pInv.set(item.slug, {
-          id: `inv_${playerId}_${item.slug}`,
-          playerId,
-          itemSlug: item.slug,
-          itemName: item.name,
-          category: item.category,
-          quantity: 999,
-          metadataJson: {},
-        });
-      }
-    }
-
-    result = {
-      success: true,
-      code: 'DEVTEST26',
-      creditsBalance: 999999,
-      isFiveStarGeneral: true,
-      message: '⚡ DEVTEST26 GOD-MODE ACTIVATED: VIP Unlocked • 999,999 GC • All 9 Worlds & Max Inventory Granted',
-    };
-  } else if (code === 'MARS2026') {
-    const reward = 500;
-    const res = await rewardPlayerCredits(playerId, reward);
-    result = {
-      success: true,
-      code: 'MARS2026',
-      creditsBalance: res.newBalance,
-      message: `Promo code redeemed! +${reward} Galaxy Coins added.`,
-    };
-  } else {
-    throw new Error(`Invalid or expired promo code: ${code}`);
-  }
-
-  // Record one-time redemption
-  if (sql) {
-    try {
-      await sql`
-        INSERT INTO redeemed_promo_codes (player_id, code, redeemed_at)
-        VALUES (${playerId}, ${code}, NOW())
-        ON CONFLICT (player_id, code) DO NOTHING;
-      `;
-    } catch (err) {
-      console.error('[Neon Wallet Error] Failed recording promo code redemption:', err);
-      if (isNeonConfigured()) {
-        throw err;
-      }
-    }
-  } else {
-    const mem = getMemoryStore();
-    mem.redeemedPromoCodes.add(`${playerId}:${code}`);
-  }
-
-  return result;
 }
