@@ -60,12 +60,24 @@ public:
 
     [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
 
+    // Configure security hardening limits (defaults are production-safe)
+    void set_allowed_origin(std::string origin) { allowed_origin_ = std::move(origin); }
+    void set_auth_secret(std::string secret)    { auth_secret_ = std::move(secret); }
+    void set_require_command_auth(bool req)     { require_command_auth_ = req; }
+    void set_max_connections(std::size_t cap)   { max_connections_ = cap; }
+    void set_handshake_timeout_ms(uint32_t ms)  { handshake_timeout_ms_ = ms; }
+
 private:
     struct ClientConn {
-        int                    fd = -1;
-        bool                   ws_upgraded = false;
-        std::vector<std::byte> recv_buf;
-        std::vector<std::byte> send_buf;
+        int                                   fd = -1;
+        bool                                  ws_upgraded = false;
+        bool                                  authenticated = false;
+        uint32_t                              bound_astronaut_id = 0;
+        std::chrono::steady_clock::time_point connected_at{};
+        std::chrono::steady_clock::time_point rate_window_start{};
+        uint32_t                              msgs_in_window = 0;
+        std::vector<std::byte>                recv_buf;
+        std::vector<std::byte>                send_buf;
     };
 
     struct DelayedBroadcast {
@@ -74,15 +86,17 @@ private:
     };
 
     static constexpr std::size_t kRetransmitCacheSize = 256;
+    static constexpr uint32_t    kMaxMsgsPerSec       = 60;
 
     void event_loop(int pin_core);
     void accept_all();
     void handle_read(int fd);
     void handle_write(int fd);
+    void reap_stale_handshakes();
     void flush_delayed_broadcasts();
     void flush_all_clients_locked();
     void close_client(int fd);
-    void handle_binary_packet(ClientConn& client, std::span<const std::byte> payload);
+    bool handle_binary_packet(ClientConn& client, std::span<const std::byte> payload);
     void enqueue_packet_locked(ClientConn& client, Opcode opcode, uint32_t seq,
                                std::span<const std::byte> payload);
     void wake_loop() noexcept;
@@ -92,6 +106,12 @@ private:
     SoAWorld&         world_;
     DonkiChaosEngine& chaos_;
     SeekHandler       seek_handler_;
+
+    std::string       allowed_origin_;
+    std::string       auth_secret_ = "jat-local-dev-only-session-secret-do-not-use-in-prod";
+    bool              require_command_auth_ = true;
+    std::size_t       max_connections_ = 1024U;
+    uint32_t          handshake_timeout_ms_ = 5000U;
 
     int listen_fd_ = -1;
     int epoll_fd_  = -1;

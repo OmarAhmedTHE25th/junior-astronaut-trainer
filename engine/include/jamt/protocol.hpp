@@ -33,6 +33,7 @@ enum class Opcode : uint16_t {
     Ping             = 0x000A,
     Pong             = 0x000B,
     UartOverride     = 0x000C, // Tiva-C SW1/SW2 hardware interrupt override
+    AuthTicket       = 0x000D, // Client -> Server: 28-byte HMAC-SHA256 signed astronaut ticket
 };
 
 // Bitmask flags for changed vitals in delta-compressed telemetry frames
@@ -194,6 +195,10 @@ struct alignas(4) OpCardCommand {
     uint8_t  boost_mask;    // bit 0=nanogel, bit 1=repair_paste, bit 2=overclock
 };
 static_assert(sizeof(OpCardCommand) == 8, "OpCardCommand must be 8 bytes");
+
+// Short-lived (60s) signed ticket issued by Next.js /api/auth/engine-ticket
+// Wire layout (28 bytes packed): astronaut_id(4B LE) | expires_unix(8B LE) | hmac_sha256_trunc16(16B)
+inline constexpr std::size_t kAuthTicketWireSize = 28U;
 
 // ============================================================================
 // Hardware-Accelerated CRC32C (Castagnoli, poly 0x82F63B78) + Software Fallback

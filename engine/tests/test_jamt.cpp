@@ -416,6 +416,127 @@ void test_epoll_g2_jitter_delivery() {
     reactor.stop();
 }
 
+// 10. Verify Phase 5 Hardening: Junk-Stream Cutoff & Signed AuthTicket Astronaut Binding
+void test_epoll_hardening_and_auth_ticket() {
+    jamt::SoAWorld world(16, 0x9999U);
+    world.init_astronauts(16, 0);
+
+    jamt::DonkiChaosEngine chaos("../src/data/donki-events.json");
+    chaos.set_storm_level(0);
+
+    jamt::EpollReactor reactor(0, world, chaos);
+    reactor.set_auth_secret("unit-test-shared-hmac-secret-123456");
+    reactor.set_require_command_auth(true);
+    CHECK(reactor.start(-1));
+    const uint16_t port = reactor.bound_port();
+    CHECK(port > 0);
+
+    auto connect_raw = [&]() -> int {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+    };
+
+    // (a) Oversized junk stream (> 8 KB pre-upgrade) must be cut off immediately
+    {
+        const int junk_fd = connect_raw();
+        CHECK(junk_fd >= 0);
+        std::vector<char> junk(16384, 'X');
+        (void)::send(junk_fd, junk.data(), junk.size(), MSG_NOSIGNAL);
+        for (int i = 0; i < 30 && reactor.connected_clients() > 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(reactor.connected_clients() == 0U);
+        ::close(junk_fd);
+    }
+
+    // (b) Valid WebSocket upgrade + HMAC-SHA256 AuthTicket binds connection to astronaut 5
+    {
+        const int sfd = connect_raw();
+        CHECK(sfd >= 0);
+        const std::string upgrade =
+            "GET / HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n";
+        CHECK(::send(sfd, upgrade.data(), upgrade.size(), 0) == static_cast<ssize_t>(upgrade.size()));
+        char resp_buf[256]{};
+        CHECK(::recv(sfd, resp_buf, sizeof(resp_buf) - 1, 0) > 0);
+
+        auto send_masked_pkt = [&](jamt::Opcode op, const void* payload_ptr, uint16_t payload_len) {
+            jamt::PacketHeader hdr{};
+            hdr.magic = jamt::kProtocolMagic;
+            hdr.opcode = static_cast<uint16_t>(op);
+            hdr.payload_len = payload_len;
+            hdr.seq = 1;
+            hdr.crc32c = jamt::crc32c(std::span<const std::byte>(
+                reinterpret_cast<const std::byte*>(payload_ptr), payload_len));
+
+            std::vector<uint8_t> pkt(sizeof(hdr) + payload_len);
+            std::memcpy(pkt.data(), &hdr, sizeof(hdr));
+            std::memcpy(pkt.data() + sizeof(hdr), payload_ptr, payload_len);
+
+            const uint8_t mask[4] = {0xAA, 0xBB, 0xCC, 0xDD};
+            std::vector<uint8_t> ws;
+            ws.push_back(0x82);
+            ws.push_back(static_cast<uint8_t>(0x80 | pkt.size()));
+            ws.insert(ws.end(), mask, mask + 4);
+            for (std::size_t i = 0; i < pkt.size(); ++i) {
+                ws.push_back(pkt[i] ^ mask[i & 3U]);
+            }
+            (void)::send(sfd, ws.data(), ws.size(), MSG_NOSIGNAL);
+        };
+
+        // 1. Unauthenticated CommandOpCard for astronaut 7 -> must be ignored (cmd_ring stays empty)
+        jamt::OpCardCommand bad_cmd{7, 0, 0, 0};
+        send_masked_pkt(jamt::Opcode::CommandOpCard, &bad_cmd, sizeof(bad_cmd));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        CHECK(world.cmd_ring.empty_approx());
+
+        // 2. Authenticate with signed 28-byte HMAC-SHA256 AuthTicket for astronaut 5
+        std::array<std::byte, jamt::kAuthTicketWireSize> ticket{};
+        const uint32_t astro_id = 5U;
+        const uint64_t exp_unix = static_cast<uint64_t>(std::time(nullptr)) + 60ULL;
+        std::memcpy(ticket.data(), &astro_id, 4);
+        std::memcpy(ticket.data() + 4, &exp_unix, 8);
+        const auto mac = jamt::compute_hmac_sha256_trunc16(
+            std::span<const std::byte>(ticket.data(), 12),
+            "unit-test-shared-hmac-secret-123456");
+        std::memcpy(ticket.data() + 12, mac.data(), 16);
+        send_masked_pkt(jamt::Opcode::AuthTicket, ticket.data(), static_cast<uint16_t>(ticket.size()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+        // 3. Cross-astronaut CommandOpCard for astronaut 7 -> still rejected!
+        send_masked_pkt(jamt::Opcode::CommandOpCard, &bad_cmd, sizeof(bad_cmd));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        CHECK(world.cmd_ring.empty_approx());
+
+        // 4. Authorized CommandOpCard for bound astronaut 5 -> accepted into cmd_ring!
+        jamt::OpCardCommand good_cmd{5, 2, 1, 0};
+        send_masked_pkt(jamt::Opcode::CommandOpCard, &good_cmd, sizeof(good_cmd));
+        for (int i = 0; i < 30 && world.cmd_ring.empty_approx(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(!world.cmd_ring.empty_approx());
+        jamt::PlayerCommand popped{};
+        CHECK(world.cmd_ring.try_pop(popped));
+        CHECK(popped.astronaut_id == 5U);
+
+        ::close(sfd);
+    }
+
+    reactor.stop();
+}
+
 } // namespace
 
 int main() {
@@ -432,6 +553,7 @@ int main() {
     RUN_TEST(test_epoll_ws_and_seu_nack_recovery);
     RUN_TEST(test_uart_led_and_pg_sink);
     RUN_TEST(test_epoll_g2_jitter_delivery);
+    RUN_TEST(test_epoll_hardening_and_auth_ticket);
 
     std::printf("----------------------------------------------------------------\n");
     std::printf("  Results: %d passed, %d failed\n", g_passed, g_failed);

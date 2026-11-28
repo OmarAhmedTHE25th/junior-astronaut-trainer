@@ -23,6 +23,7 @@ export const enum Opcode {
   Ping = 0x000a,
   Pong = 0x000b,
   UartOverride = 0x000c,
+  AuthTicket = 0x000d,
 }
 
 export interface DecodedTelemetryFrame {
@@ -244,6 +245,7 @@ export class BinaryTelemetryClient {
         if (this.ws !== ws) return;
         this.snapshot.status = 'connected';
         this.emit();
+        void this.authenticateConnection();
       };
 
       ws.onmessage = (ev: MessageEvent) => {
@@ -321,6 +323,24 @@ export class BinaryTelemetryClient {
         this.snapshot.metrics = decodeEngineMetrics(view, 16);
         this.emit();
       }
+    }
+  }
+
+  private async authenticateConnection(): Promise<void> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      const res = await fetch('/api/auth/engine-ticket', { credentials: 'same-origin' });
+      if (!res.ok) return;
+      const data = (await res.json()) as { success?: boolean; ticketHex?: string };
+      if (!data.success || !data.ticketHex || data.ticketHex.length !== 56) return;
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      const payload = new Uint8Array(28);
+      for (let i = 0; i < 28; i++) {
+        payload[i] = parseInt(data.ticketHex.slice(i * 2, i * 2 + 2), 16);
+      }
+      this.ws.send(buildPacket(Opcode.AuthTicket, ++this.txSeq, payload));
+    } catch {
+      // Non-fatal: read-only telemetry still streams without command auth
     }
   }
 

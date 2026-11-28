@@ -19,10 +19,14 @@ enum class WsOpcode : uint8_t {
     Pong         = 0xA,
 };
 
+inline constexpr std::size_t kMaxWsHandshakeBytes = 8192U;
+inline constexpr std::size_t kMaxWsPayloadBytes   = 4096U;
+
 struct WsParsedFrame {
     WsOpcode                   opcode = WsOpcode::Binary;
     bool                       fin = true;
     bool                       masked = false;
+    bool                       oversized = false; // True if payload_len > kMaxWsPayloadBytes
     uint8_t                    mask_key[4] = {0, 0, 0, 0};
     std::span<const std::byte> payload;      // Zero-copy view into caller's recv buffer
     std::size_t                consumed = 0; // Total wire bytes consumed
@@ -30,6 +34,18 @@ struct WsParsedFrame {
 
 // RFC 6455 SHA-1 + Base64 Sec-WebSocket-Accept key computation
 std::string compute_ws_accept_key(std::string_view client_key);
+
+// Extract Origin header value from an HTTP Upgrade request (empty if absent)
+std::string extract_http_header(std::string_view http_request, std::string_view header_name);
+
+// Verify HMAC-SHA256 truncated-16 ticket issued by Next.js /api/auth/engine-ticket
+bool verify_hmac_sha256_trunc16(std::span<const std::byte> data,
+                                std::string_view secret,
+                                std::span<const std::byte> expected_mac16) noexcept;
+
+// Compute HMAC-SHA256 truncated to 16 bytes (used in tests & ticket verification)
+std::array<uint8_t, 16> compute_hmac_sha256_trunc16(std::span<const std::byte> data,
+                                                    std::string_view secret) noexcept;
 
 // Parse HTTP Upgrade request and build HTTP 101 Switching Protocols response
 std::optional<std::string> build_ws_handshake_response(std::string_view http_request);

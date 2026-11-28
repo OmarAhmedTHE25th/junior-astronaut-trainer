@@ -4,7 +4,9 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -62,7 +64,16 @@ EpollReactor::EpollReactor(uint16_t port,
     : port_(port),
       world_(world),
       chaos_(chaos),
-      seek_handler_(std::move(seek_handler)) {}
+      seek_handler_(std::move(seek_handler)) {
+    if (const char* env_secret = std::getenv("ENGINE_AUTH_SECRET")) {
+        if (std::strlen(env_secret) >= 16U) auth_secret_ = env_secret;
+    } else if (const char* sess_secret = std::getenv("SESSION_SECRET")) {
+        if (std::strlen(sess_secret) >= 16U) auth_secret_ = sess_secret;
+    }
+    if (const char* env_origin = std::getenv("ENGINE_ALLOWED_ORIGIN")) {
+        allowed_origin_ = env_origin;
+    }
+}
 
 EpollReactor::~EpollReactor() {
     stop();
@@ -210,6 +221,26 @@ void EpollReactor::flush_delayed_broadcasts() {
     flush_all_clients_locked();
 }
 
+void EpollReactor::reap_stale_handshakes() {
+    const auto now = std::chrono::steady_clock::now();
+    const auto timeout = std::chrono::milliseconds(handshake_timeout_ms_);
+    std::lock_guard<std::mutex> lk(clients_mu_);
+    std::vector<int> expired;
+    for (const auto& [cfd, c] : clients_) {
+        if (!c.ws_upgraded && (now - c.connected_at) > timeout) {
+            expired.push_back(cfd);
+        }
+    }
+    for (int dfd : expired) {
+        ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, dfd, nullptr);
+        ::close(dfd);
+        clients_.erase(dfd);
+    }
+    if (!expired.empty()) {
+        client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+    }
+}
+
 void EpollReactor::event_loop(int pin_core) {
     pin_thread_to_core(pin_core);
 
@@ -247,6 +278,7 @@ void EpollReactor::event_loop(int pin_core) {
             }
         }
         flush_delayed_broadcasts();
+        reap_stale_handshakes();
     }
 }
 
@@ -260,6 +292,13 @@ void EpollReactor::accept_all() {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             break;
         }
+
+        // Enforce hard max_connections cap before adding to epoll
+        if (client_count_.load(std::memory_order_relaxed) >= max_connections_) {
+            ::close(cfd);
+            continue;
+        }
+
         int nodelay = 1;
         (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
         (void)set_nonblocking(cfd);
@@ -273,8 +312,11 @@ void EpollReactor::accept_all() {
         }
 
         std::lock_guard<std::mutex> lk(clients_mu_);
+        const auto now = std::chrono::steady_clock::now();
         ClientConn conn{};
         conn.fd = cfd;
+        conn.connected_at = now;
+        conn.rate_window_start = now;
         conn.recv_buf.reserve(4096);
         conn.send_buf.reserve(4096);
         clients_.emplace(cfd, std::move(conn));
@@ -299,68 +341,114 @@ void EpollReactor::handle_read(int fd) {
     if (it == clients_.end()) return;
     ClientConn& client = it->second;
 
+    auto drop_client = [&]() {
+        ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+        ::close(fd);
+        clients_.erase(it);
+        client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+    };
+
+    const std::size_t max_buf = client.ws_upgraded
+        ? (kMaxWsPayloadBytes + 64U)
+        : kMaxWsHandshakeBytes;
+
     std::byte tmp[4096];
     while (true) {
         const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n > 0) {
+            if (client.recv_buf.size() + static_cast<std::size_t>(n) > max_buf) {
+                // Hard cap exceeded (junk stream or oversized header/frame) -> cut off immediately
+                drop_client();
+                return;
+            }
             client.recv_buf.insert(client.recv_buf.end(), tmp, tmp + n);
         } else if (n == 0) {
-            ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
-            ::close(fd);
-            clients_.erase(it);
-            client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+            drop_client();
             return;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-            ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
-            ::close(fd);
-            clients_.erase(it);
-            client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+            drop_client();
             return;
         }
     }
 
     if (!client.ws_upgraded) {
         std::string_view req(reinterpret_cast<const char*>(client.recv_buf.data()), client.recv_buf.size());
-        auto resp = build_ws_handshake_response(req);
-        if (resp.has_value()) {
-            const auto* p = reinterpret_cast<const std::byte*>(resp->data());
-            client.send_buf.insert(client.send_buf.end(), p, p + resp->size());
-            const std::size_t end_hdr = req.find("\r\n\r\n") + 4U;
-            client.recv_buf.erase(client.recv_buf.begin(), client.recv_buf.begin() + static_cast<std::ptrdiff_t>(end_hdr));
-            client.ws_upgraded = true;
-            // Flush handshake response immediately
-            const ssize_t w = ::send(fd, client.send_buf.data(), client.send_buf.size(), MSG_NOSIGNAL);
-            if (w > 0) {
-                client.send_buf.erase(client.send_buf.begin(), client.send_buf.begin() + w);
+        if (req.find("\r\n\r\n") == std::string_view::npos) {
+            return;
+        }
+
+        // Enforce Origin check when ENGINE_ALLOWED_ORIGIN is configured
+        if (!allowed_origin_.empty()) {
+            const std::string origin = extract_http_header(req, "Origin");
+            if (origin != allowed_origin_) {
+                static constexpr std::string_view kForbidden =
+                    "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n";
+                (void)::send(fd, kForbidden.data(), kForbidden.size(), MSG_NOSIGNAL);
+                drop_client();
+                return;
             }
+        }
+
+        auto resp = build_ws_handshake_response(req);
+        if (!resp.has_value()) {
+            drop_client();
+            return;
+        }
+
+        const auto* p = reinterpret_cast<const std::byte*>(resp->data());
+        client.send_buf.insert(client.send_buf.end(), p, p + resp->size());
+        const std::size_t end_hdr = req.find("\r\n\r\n") + 4U;
+        client.recv_buf.erase(client.recv_buf.begin(), client.recv_buf.begin() + static_cast<std::ptrdiff_t>(end_hdr));
+        client.ws_upgraded = true;
+        const ssize_t w = ::send(fd, client.send_buf.data(), client.send_buf.size(), MSG_NOSIGNAL);
+        if (w > 0) {
+            client.send_buf.erase(client.send_buf.begin(), client.send_buf.begin() + w);
         }
         return;
     }
 
-    // Parse zero-copy WebSocket binary frames
+    // Parse zero-copy WebSocket binary frames with rate limiting & frame size enforcement
     std::vector<std::byte> unmasked;
+    const auto now = std::chrono::steady_clock::now();
     while (!client.recv_buf.empty()) {
         auto frame_opt = parse_ws_frame(client.recv_buf);
         if (!frame_opt.has_value()) break;
 
         const WsParsedFrame& f = *frame_opt;
+        if (f.oversized) {
+            drop_client();
+            return;
+        }
+
+        // Per-client message rate limit (sliding 1-second window)
+        if ((now - client.rate_window_start) >= std::chrono::seconds(1)) {
+            client.rate_window_start = now;
+            client.msgs_in_window = 0;
+        }
+        if (++client.msgs_in_window > kMaxMsgsPerSec) {
+            drop_client();
+            return;
+        }
+
         if (f.opcode == WsOpcode::Close) {
-            ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
-            ::close(fd);
-            clients_.erase(it);
-            client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+            drop_client();
             return;
         } else if (f.opcode == WsOpcode::Ping) {
             unmask_ws_payload(f.payload, f.mask_key, unmasked);
             auto pong = encode_ws_binary_frame(unmasked, WsOpcode::Pong);
             client.send_buf.insert(client.send_buf.end(), pong.begin(), pong.end());
         } else if (f.opcode == WsOpcode::Binary) {
+            bool ok = true;
             if (f.masked) {
                 unmask_ws_payload(f.payload, f.mask_key, unmasked);
-                handle_binary_packet(client, unmasked);
+                ok = handle_binary_packet(client, unmasked);
             } else {
-                handle_binary_packet(client, f.payload);
+                ok = handle_binary_packet(client, f.payload);
+            }
+            if (!ok) {
+                drop_client();
+                return;
             }
         }
 
@@ -403,20 +491,46 @@ void EpollReactor::enqueue_packet_locked(ClientConn& client, Opcode opcode, uint
     client.send_buf.insert(client.send_buf.end(), ws_frame.begin(), ws_frame.end());
 }
 
-void EpollReactor::handle_binary_packet(ClientConn& client, std::span<const std::byte> data) {
-    if (data.size() < sizeof(PacketHeader)) return;
+bool EpollReactor::handle_binary_packet(ClientConn& client, std::span<const std::byte> data) {
+    if (data.size() < sizeof(PacketHeader)) return true;
 
     PacketHeader hdr{};
     std::memcpy(&hdr, data.data(), sizeof(PacketHeader));
-    if (hdr.magic != kProtocolMagic) return;
-    if (data.size() < sizeof(PacketHeader) + hdr.payload_len) return;
+    if (hdr.magic != kProtocolMagic) return false;
+    if (data.size() < sizeof(PacketHeader) + hdr.payload_len) return true;
 
     const auto payload = data.subspan(sizeof(PacketHeader), hdr.payload_len);
     const auto op = static_cast<Opcode>(hdr.opcode);
 
+    if (op == Opcode::AuthTicket && payload.size() == kAuthTicketWireSize) {
+        // Wire layout: astronaut_id(4B LE) | expires_unix(8B LE) | hmac_sha256_trunc16(16B)
+        const auto signed_body = payload.subspan(0, 12);
+        const auto mac16       = payload.subspan(12, 16);
+        if (!verify_hmac_sha256_trunc16(signed_body, auth_secret_, mac16)) {
+            return false; // Invalid signature -> disconnect
+        }
+        uint32_t astronaut_id = 0;
+        uint64_t expires_unix = 0;
+        std::memcpy(&astronaut_id, payload.data(), 4);
+        std::memcpy(&expires_unix, payload.data() + 4, 8);
+        const uint64_t now_unix = static_cast<uint64_t>(std::time(nullptr));
+        if (expires_unix < now_unix) {
+            return false; // Expired ticket
+        }
+        client.authenticated = true;
+        client.bound_astronaut_id = astronaut_id;
+        return true;
+    }
+
     if (op == Opcode::CommandOpCard && payload.size() >= sizeof(OpCardCommand)) {
         OpCardCommand op_cmd{};
         std::memcpy(&op_cmd, payload.data(), sizeof(op_cmd));
+        // Enforce signed ticket & astronaut binding so a client cannot command someone else's astronaut
+        if (require_command_auth_) {
+            if (!client.authenticated || op_cmd.astronaut_id != client.bound_astronaut_id) {
+                return true; // Silently drop unauthorized command
+            }
+        }
         PlayerCommand cmd{};
         cmd.astronaut_id = op_cmd.astronaut_id;
         cmd.kind         = PlayerCmdKind::PlayOpCard;
@@ -458,6 +572,7 @@ void EpollReactor::handle_binary_packet(ClientConn& client, std::span<const std:
     } else if (op == Opcode::Ping) {
         enqueue_packet_locked(client, Opcode::Pong, hdr.seq, {});
     }
+    return true;
 }
 
 void EpollReactor::broadcast_telemetry(const AstronautTelemetryFrame& clean_frame) {
