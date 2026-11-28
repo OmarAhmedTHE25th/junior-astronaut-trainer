@@ -4,6 +4,7 @@
 #include "jamt/pg_sink.hpp"
 #include "jamt/protocol.hpp"
 #include "jamt/soa_world.hpp"
+#include "jamt/spsc_ring.hpp"
 #include "jamt/uart_bridge.hpp"
 #include "jamt/wal_ledger.hpp"
 
@@ -17,6 +18,8 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <pthread.h>
+#include <sched.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,6 +30,18 @@ std::atomic<bool> g_shutdown{false};
 
 void handle_signal(int) noexcept {
     g_shutdown.store(true, std::memory_order_release);
+}
+
+void pin_current_thread(int core_id) noexcept {
+#ifdef __linux__
+    if (core_id < 0) return;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(static_cast<std::size_t>(core_id), &cpuset);
+    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
+#else
+    (void)core_id;
+#endif
 }
 
 inline uint64_t monotonic_raw_ns() noexcept {
@@ -141,7 +156,34 @@ int main(int argc, char** argv) {
                 uart_ok ? "CONNECTED" : "OFFLINE");
     std::fflush(stdout);
 
-    // 8. Simulation Tick Loop (Core 1)
+    // 8. Dedicated Core 2 Storage & WAL Flusher Thread (decoupled via lock-free SPSC ring)
+    jamt::SpscRingBuffer<jamt::AstronautTelemetryFrame, 8192> recorder_ring;
+    std::atomic<bool> flusher_running{true};
+    std::thread storage_flusher([&]() {
+        pin_current_thread(2);
+        jamt::AstronautTelemetryFrame rec_frame{};
+        uint64_t appended = 0;
+        while (flusher_running.load(std::memory_order_acquire) || !recorder_ring.empty_approx()) {
+            bool did_work = false;
+            while (recorder_ring.try_pop(rec_frame)) {
+                (void)recorder.append(rec_frame);
+                ++appended;
+                did_work = true;
+                if ((appended % 10ULL) == 0ULL) {
+                    recorder.sync(true);
+                }
+            }
+            (void)wal.flush_wal();
+            if (!did_work) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        recorder.sync(false);
+        (void)wal.flush_wal();
+    });
+
+    // 9. Simulation Tick Loop (Explicitly pinned to Core 1)
+    pin_current_thread(1);
     const auto tick_period = std::chrono::microseconds(1'000'000U / tick_hz);
     std::vector<uint64_t> latency_window;
     latency_window.reserve(256);
@@ -153,7 +195,7 @@ int main(int argc, char** argv) {
 
         world.step_tick(t0);
         auto frame = world.snapshot_frame(0, t0, ++frame_seq);
-        (void)recorder.append(frame);
+        (void)recorder_ring.try_push(frame);
         reactor.broadcast_telemetry(frame);
 
         if (uart.is_connected()) {
@@ -189,7 +231,6 @@ int main(int argc, char** argv) {
             if (latency_window.size() >= 256U) {
                 latency_window.clear();
             }
-            recorder.sync(true);
         }
 
         const auto elapsed = std::chrono::steady_clock::now() - loop_start;
@@ -199,6 +240,10 @@ int main(int argc, char** argv) {
     }
 
     std::printf("[jamt-engine] Shutting down cleanly...\n");
+    flusher_running.store(false, std::memory_order_release);
+    if (storage_flusher.joinable()) {
+        storage_flusher.join();
+    }
     reactor.stop();
     uart.stop();
     chaos.stop();
