@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -22,7 +23,13 @@ class FlightRecorder;
 // ============================================================================
 // Edge-Triggered Linux epoll Binary WebSocket Reactor (Core 0)
 // Supports SO_REUSEPORT, EPOLLET, RFC 6455 binary frames (opcode 0x02),
-// DONKI SEU bit-flip fault injection + NACK retransmission cache, and SEEK_TICK.
+// DONKI G1-G2 stochastic jitter queue, G3-G4 SEU bit-flip injection + NACK
+// retransmission cache, and SEEK_TICK replay.
+//
+// Concurrency boundary:
+//   - Inbound commands/hazards (cmd_ring, hazard_ring) and storage (recorder_ring)
+//     are lock-free SPSC rings.
+//   - Outbound multi-client fan-out (clients_ / delayed_queue_) is mutex-guarded.
 // ============================================================================
 class EpollReactor {
 public:
@@ -61,12 +68,19 @@ private:
         std::vector<std::byte> send_buf;
     };
 
+    struct DelayedBroadcast {
+        std::chrono::steady_clock::time_point release_at;
+        std::vector<std::byte>                ws_bytes;
+    };
+
     static constexpr std::size_t kRetransmitCacheSize = 256;
 
     void event_loop(int pin_core);
     void accept_all();
     void handle_read(int fd);
     void handle_write(int fd);
+    void flush_delayed_broadcasts();
+    void flush_all_clients_locked();
     void close_client(int fd);
     void handle_binary_packet(ClientConn& client, std::span<const std::byte> payload);
     void enqueue_packet_locked(ClientConn& client, Opcode opcode, uint32_t seq,
@@ -90,6 +104,11 @@ private:
 
     std::mutex                          clients_mu_;
     std::unordered_map<int, ClientConn> clients_;
+
+    // G1-G2 stochastic jitter queue (non-blocking delayed release in epoll loop)
+    std::mutex                    delayed_mu_;
+    std::vector<DelayedBroadcast> delayed_queue_;
+    std::atomic<bool>             has_delayed_{false};
 
     // Clean frame ring cache for instant NACK retransmission after DONKI SEU flips
     std::mutex                                                      cache_mu_;

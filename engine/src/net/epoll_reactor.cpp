@@ -154,6 +154,62 @@ void EpollReactor::wake_loop() noexcept {
     }
 }
 
+void EpollReactor::flush_all_clients_locked() {
+    std::vector<int> dead;
+    for (auto& [cfd, c] : clients_) {
+        if (!c.send_buf.empty()) {
+            const ssize_t w = ::send(cfd, c.send_buf.data(), c.send_buf.size(), MSG_NOSIGNAL);
+            if (w > 0) {
+                c.send_buf.erase(c.send_buf.begin(), c.send_buf.begin() + w);
+            } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                dead.push_back(cfd);
+            }
+        }
+    }
+    for (int dfd : dead) {
+        ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, dfd, nullptr);
+        ::close(dfd);
+        clients_.erase(dfd);
+    }
+    client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+}
+
+void EpollReactor::flush_delayed_broadcasts() {
+    if (!has_delayed_.load(std::memory_order_acquire)) return;
+
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::vector<std::byte>> ready;
+    {
+        std::lock_guard<std::mutex> dlk(delayed_mu_);
+        std::size_t write_idx = 0;
+        for (std::size_t i = 0; i < delayed_queue_.size(); ++i) {
+            if (delayed_queue_[i].release_at <= now) {
+                ready.push_back(std::move(delayed_queue_[i].ws_bytes));
+            } else {
+                if (write_idx != i) {
+                    delayed_queue_[write_idx] = std::move(delayed_queue_[i]);
+                }
+                ++write_idx;
+            }
+        }
+        delayed_queue_.resize(write_idx);
+        has_delayed_.store(!delayed_queue_.empty(), std::memory_order_release);
+    }
+
+    if (ready.empty()) return;
+
+    std::lock_guard<std::mutex> lk(clients_mu_);
+    for (const auto& ws_bytes : ready) {
+        for (auto& [_, c] : clients_) {
+            if (!c.ws_upgraded) continue;
+            if (c.send_buf.size() < 65536U) {
+                c.send_buf.insert(c.send_buf.end(), ws_bytes.begin(), ws_bytes.end());
+            }
+        }
+    }
+    flush_all_clients_locked();
+}
+
 void EpollReactor::event_loop(int pin_core) {
     pin_thread_to_core(pin_core);
 
@@ -161,7 +217,8 @@ void EpollReactor::event_loop(int pin_core) {
     epoll_event events[kMaxEvents];
 
     while (running_.load(std::memory_order_acquire)) {
-        const int n = ::epoll_wait(epoll_fd_, events, kMaxEvents, 50);
+        const int wait_ms = has_delayed_.load(std::memory_order_acquire) ? 5 : 50;
+        const int n = ::epoll_wait(epoll_fd_, events, kMaxEvents, wait_ms);
         if (n < 0) {
             if (errno == EINTR) continue;
             break;
@@ -174,25 +231,8 @@ void EpollReactor::event_loop(int pin_core) {
             } else if (fd == wake_fd_) {
                 uint64_t sink = 0;
                 while (::read(wake_fd_, &sink, sizeof(sink)) > 0) {}
-                // Flush pending outbound buffers for all upgraded clients
                 std::lock_guard<std::mutex> lk(clients_mu_);
-                std::vector<int> dead;
-                for (auto& [cfd, c] : clients_) {
-                    if (!c.send_buf.empty()) {
-                        const ssize_t w = ::send(cfd, c.send_buf.data(), c.send_buf.size(), MSG_NOSIGNAL);
-                        if (w > 0) {
-                            c.send_buf.erase(c.send_buf.begin(), c.send_buf.begin() + w);
-                        } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                            dead.push_back(cfd);
-                        }
-                    }
-                }
-                for (int dfd : dead) {
-                    ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, dfd, nullptr);
-                    ::close(dfd);
-                    clients_.erase(dfd);
-                }
-                client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+                flush_all_clients_locked();
             } else {
                 if (ev & (EPOLLERR | EPOLLHUP)) {
                     close_client(fd);
@@ -206,6 +246,7 @@ void EpollReactor::event_loop(int pin_core) {
                 }
             }
         }
+        flush_delayed_broadcasts();
     }
 }
 
@@ -443,6 +484,22 @@ void EpollReactor::broadcast_telemetry(const AstronautTelemetryFrame& clean_fram
         Opcode::TelemetryFrame,
         wire_frame.seq,
         std::span<const std::byte>(reinterpret_cast<const std::byte*>(&wire_frame), sizeof(wire_frame)));
+
+    // G1-G2 stochastic packet delay/jitter (15-40 ms): release non-blockingly in epoll loop
+    if (fault.delay_ms > 0U) {
+        {
+            std::lock_guard<std::mutex> dlk(delayed_mu_);
+            if (delayed_queue_.size() < 2048U) {
+                delayed_queue_.push_back(DelayedBroadcast{
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(fault.delay_ms),
+                    std::move(ws_bytes),
+                });
+                has_delayed_.store(true, std::memory_order_release);
+            }
+        }
+        wake_loop();
+        return;
+    }
 
     {
         std::lock_guard<std::mutex> lk(clients_mu_);
