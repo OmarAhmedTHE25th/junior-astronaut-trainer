@@ -262,7 +262,7 @@ export default function ColonyStoreContent({ layoutMode = 'page' }: ColonyStoreC
     return inventory.reduce((sum, item) => sum + (item.quantity > 0 ? item.quantity : 0), 0);
   }, [inventory]);
 
-  // Handle Promo Code Redemption & DEVTEST26 God-Mode Override
+  // Handle Promo Code Redemption (server-validated & session-bound)
   const handleRedeemPromo = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
@@ -277,51 +277,20 @@ export default function ColonyStoreContent({ layoutMode = 'page' }: ColonyStoreC
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            playerId: activeCadet.cadetId,
             code: cleanCode,
           }),
         });
         const data = await res.json();
 
         if (data.success) {
-          if (cleanCode === 'DEVTEST26') {
-            activateGeneral();
-            unlockFiveStarGeneral();
-            syncWallet(999999, true);
-            unlockAllPlanetsGodMode();
-            unlockAllBadgesGodMode();
-
-            try {
-              const maxCombatInventory: Record<string, number> = {
-                'oxygen-canister': 999,
-                'fuel-cell': 999,
-                'rad-shielding': 999,
-                'hull-plating': 999,
-                'hydroponic-rations': 999,
-                'emergency-scrubber': 999,
-              };
-              localStorage.setItem('jat_combat_inventory_v1', JSON.stringify(maxCombatInventory));
-              window.dispatchEvent(new Event('jat-inventory-updated'));
-            } catch {}
-
-            playVictory();
-            setGodModeBanner(
-              '⚡ DEVTEST26 GOD-MODE ACTIVATED: VIP Unlocked • 999,999 GC • All 9 Worlds & Max Inventory Granted'
-            );
-            setStatusMsg({
-              type: 'success',
-              text: '⚡ DEVTEST26 GOD-MODE ACTIVATED: 999,999 GC, VIP status, all 9 planets, all badges, and 999 supplies granted!',
-            });
-          } else {
-            playSuccess();
-            if (data.creditsBalance) {
-              syncWallet(data.creditsBalance);
-            }
-            setStatusMsg({
-              type: 'success',
-              text: data.message || `Promo code ${cleanCode} applied!`,
-            });
+          playSuccess();
+          if (typeof data.creditsBalance === 'number') {
+            syncWallet(data.creditsBalance);
           }
+          setStatusMsg({
+            type: 'success',
+            text: data.message || `Promo code ${cleanCode} applied!`,
+          });
           setPromoCodeInput('');
           fetchWalletAndInventory();
         } else {
