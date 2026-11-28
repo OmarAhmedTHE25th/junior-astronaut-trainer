@@ -503,15 +503,18 @@ Alongside the Next.js frontend, the monorepo ships **`jamt-engine`**, a zero-all
 │   • EPOLLET + SO_REUSEPORT                       • Q32.32 fixed-point (int64_t)     │
 │   • RFC 6455 SHA-1/Base64                        • 24-card deck + 6×6 BR grid       │
 │   • Zero-copy std::span parser                   • Mulberry32 bit-identical PRNG    │
-│   • DONKI G1–G5 SEU bit-flip                     • SSE4.2 hardware _mm_crc32_u64    │
-│     chaos + NACK cache                                        │                     │
+│   • DONKI G1–G2 jitter queue +                   • SSE4.2 hardware _mm_crc32_u64    │
+│     G3–G4 SEU flips & NACK cache                              │                     │
+│   • Mutex-guarded client fan-out                 (SPSC recorder_ring)               │
 │                                                               ▼                     │
-│  [Core 2: Storage & WAL]                         [Core 3: Neon PG Cold Sync]        │
+│  [Core 2: Storage & WAL Flusher]                 [Core 3: Neon PG Cold Sync]        │
 │   • 64 MB fallocate + mmap slab                   • Bounded MPSC queue              │
 │   • O(log N) SEEK_TICK replay                     • libpq pipelined cold writes     │
 │   • 48B WalTradeRecord + fdatasync                • TM4C123G /dev/ttyACM0 UART      │
 └─────────────────────────────────────────────────────────────────────────────────────┘
 ```
+
+> **Concurrency Boundary:** Inbound player commands (`cmd_ring`), NASA DONKI hazards (`hazard_ring`), and flight-recorder frames (`recorder_ring`) cross core boundaries via cache-line-padded (`alignas(64)`) lock-free SPSC ring buffers; outbound multi-client WebSocket fan-out (`clients_` and the G1–G2 delayed jitter queue) in `EpollReactor` is mutex-guarded (`clients_mu_` / `delayed_mu_`).
 
 ### Measured `jamt-bench` Load Results (10,000 Concurrent Astronauts)
 
