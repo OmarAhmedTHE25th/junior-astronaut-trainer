@@ -1,0 +1,24 @@
+[Unit]
+Description=JAMT C++20 Deterministic Telemetry & Binary WebSocket Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jamt
+Group=jamt
+EnvironmentFile=-/etc/jamt/jamt-engine.env
+ExecStart=/usr/local/bin/jamt-engine \
+  --port 8080 \
+  --astronauts 2000 \
+  --hz 20 \
+  --storm 3 \
+  --data-dir /var/lib/jamt \
+  --donki-fallback /opt/jamt/donki-events.json
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,5 @@
+# TLS termination for wss://engine.your-domain.com -> jamt-engine Linux epoll reactor
+# Point Vercel NEXT_PUBLIC_ENGINE_WS_URL=wss://engine.your-domain.com
+engine.your-domain.com {
+    reverse_proxy 127.0.0.1:8080
+}
