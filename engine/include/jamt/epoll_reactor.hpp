@@ -1,0 +1,99 @@
+#pragma once
+
+#include "jamt/donki_chaos.hpp"
+#include "jamt/protocol.hpp"
+#include "jamt/soa_world.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace jamt {
+
+// Forward declaration for SEEK_TICK replay integration
+class FlightRecorder;
+
+// ============================================================================
+// Edge-Triggered Linux epoll Binary WebSocket Reactor (Core 0)
+// Supports SO_REUSEPORT, EPOLLET, RFC 6455 binary frames (opcode 0x02),
+// DONKI SEU bit-flip fault injection + NACK retransmission cache, and SEEK_TICK.
+// ============================================================================
+class EpollReactor {
+public:
+    using SeekHandler = std::function<bool(uint64_t target_tick, AstronautTelemetryFrame& out)>;
+
+    EpollReactor(uint16_t port,
+                 SoAWorld& world,
+                 DonkiChaosEngine& chaos,
+                 SeekHandler seek_handler = nullptr);
+    ~EpollReactor();
+
+    bool start(int pin_core = 0);
+    void stop();
+
+    // Thread-safe broadcast of a 64-byte telemetry frame (subject to DONKI chaos)
+    void broadcast_telemetry(const AstronautTelemetryFrame& clean_frame);
+
+    // Thread-safe broadcast of 64-byte live engine kernel/latency metrics
+    void broadcast_metrics(const EngineMetricsPayload& metrics);
+
+    [[nodiscard]] uint16_t connected_clients() const noexcept {
+        return client_count_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] uint32_t seu_nacks_recovered() const noexcept {
+        return seu_nacks_recovered_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] uint16_t bound_port() const noexcept { return bound_port_; }
+
+private:
+    struct ClientConn {
+        int                    fd = -1;
+        bool                   ws_upgraded = false;
+        std::vector<std::byte> recv_buf;
+        std::vector<std::byte> send_buf;
+    };
+
+    static constexpr std::size_t kRetransmitCacheSize = 256;
+
+    void event_loop(int pin_core);
+    void accept_all();
+    void handle_read(int fd);
+    void handle_write(int fd);
+    void close_client(int fd);
+    void handle_binary_packet(ClientConn& client, std::span<const std::byte> payload);
+    void enqueue_packet_locked(ClientConn& client, Opcode opcode, uint32_t seq,
+                               std::span<const std::byte> payload);
+    void wake_loop() noexcept;
+
+    uint16_t          port_;
+    uint16_t          bound_port_ = 0;
+    SoAWorld&         world_;
+    DonkiChaosEngine& chaos_;
+    SeekHandler       seek_handler_;
+
+    int listen_fd_ = -1;
+    int epoll_fd_  = -1;
+    int wake_fd_   = -1;
+
+    std::atomic<bool>     running_{false};
+    std::atomic<uint16_t> client_count_{0};
+    std::atomic<uint32_t> seu_nacks_recovered_{0};
+    std::thread           loop_thread_;
+
+    std::mutex                          clients_mu_;
+    std::unordered_map<int, ClientConn> clients_;
+
+    // Clean frame ring cache for instant NACK retransmission after DONKI SEU flips
+    std::mutex                                                      cache_mu_;
+    std::array<AstronautTelemetryFrame, kRetransmitCacheSize>       retransmit_cache_{};
+};
+
+} // namespace jamt

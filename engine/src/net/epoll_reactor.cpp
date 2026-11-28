@@ -1,0 +1,479 @@
+#include "jamt/epoll_reactor.hpp"
+#include "jamt/ws_codec.hpp"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace jamt {
+
+namespace {
+
+bool set_nonblocking(int fd) noexcept {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+void pin_thread_to_core(int core_id) noexcept {
+#ifdef __linux__
+    if (core_id < 0) return;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(static_cast<std::size_t>(core_id), &cpuset);
+    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
+#else
+    (void)core_id;
+#endif
+}
+
+std::vector<std::byte> pack_jamt_message(Opcode opcode, uint32_t seq, std::span<const std::byte> payload) {
+    PacketHeader hdr{};
+    hdr.magic       = kProtocolMagic;
+    hdr.opcode      = static_cast<uint16_t>(opcode);
+    hdr.payload_len = static_cast<uint16_t>(payload.size());
+    hdr.seq         = seq;
+    hdr.crc32c      = crc32c(payload);
+
+    std::vector<std::byte> msg(sizeof(PacketHeader) + payload.size());
+    std::memcpy(msg.data(), &hdr, sizeof(PacketHeader));
+    if (!payload.empty()) {
+        std::memcpy(msg.data() + sizeof(PacketHeader), payload.data(), payload.size());
+    }
+    return encode_ws_binary_frame(msg, WsOpcode::Binary);
+}
+
+} // namespace
+
+EpollReactor::EpollReactor(uint16_t port,
+                           SoAWorld& world,
+                           DonkiChaosEngine& chaos,
+                           SeekHandler seek_handler)
+    : port_(port),
+      world_(world),
+      chaos_(chaos),
+      seek_handler_(std::move(seek_handler)) {}
+
+EpollReactor::~EpollReactor() {
+    stop();
+}
+
+bool EpollReactor::start(int pin_core) {
+    if (running_.exchange(true)) return true;
+
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (listen_fd_ < 0) {
+        running_.store(false);
+        return false;
+    }
+
+    int opt = 1;
+    (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef SO_REUSEPORT
+    (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+#endif
+
+    sockaddr_in addr{};
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port        = htons(port_);
+
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        running_.store(false);
+        return false;
+    }
+
+    socklen_t addrlen = sizeof(addr);
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &addrlen) == 0) {
+        bound_port_ = ntohs(addr.sin_port);
+    }
+
+    if (::listen(listen_fd_, 1024) < 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        running_.store(false);
+        return false;
+    }
+
+    epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
+    wake_fd_  = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (epoll_fd_ < 0 || wake_fd_ < 0) {
+        stop();
+        return false;
+    }
+
+    epoll_event ev{};
+    ev.events  = EPOLLIN | EPOLLET;
+    ev.data.fd = listen_fd_;
+    ::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, listen_fd_, &ev);
+
+    ev.events  = EPOLLIN | EPOLLET;
+    ev.data.fd = wake_fd_;
+    ::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wake_fd_, &ev);
+
+    loop_thread_ = std::thread(&EpollReactor::event_loop, this, pin_core);
+    return true;
+}
+
+void EpollReactor::stop() {
+    if (!running_.exchange(false)) return;
+    wake_loop();
+    if (loop_thread_.joinable()) {
+        loop_thread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        for (auto& [fd, _] : clients_) {
+            ::close(fd);
+        }
+        clients_.clear();
+        client_count_.store(0, std::memory_order_relaxed);
+    }
+    if (wake_fd_ >= 0)   { ::close(wake_fd_);   wake_fd_ = -1; }
+    if (epoll_fd_ >= 0)  { ::close(epoll_fd_);  epoll_fd_ = -1; }
+    if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
+}
+
+void EpollReactor::wake_loop() noexcept {
+    if (wake_fd_ >= 0) {
+        uint64_t one = 1;
+        const ssize_t ignored = ::write(wake_fd_, &one, sizeof(one));
+        (void)ignored;
+    }
+}
+
+void EpollReactor::event_loop(int pin_core) {
+    pin_thread_to_core(pin_core);
+
+    constexpr int kMaxEvents = 128;
+    epoll_event events[kMaxEvents];
+
+    while (running_.load(std::memory_order_acquire)) {
+        const int n = ::epoll_wait(epoll_fd_, events, kMaxEvents, 50);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < n; ++i) {
+            const int fd = events[i].data.fd;
+            const uint32_t ev = events[i].events;
+            if (fd == listen_fd_) {
+                accept_all();
+            } else if (fd == wake_fd_) {
+                uint64_t sink = 0;
+                while (::read(wake_fd_, &sink, sizeof(sink)) > 0) {}
+                // Flush pending outbound buffers for all upgraded clients
+                std::lock_guard<std::mutex> lk(clients_mu_);
+                std::vector<int> dead;
+                for (auto& [cfd, c] : clients_) {
+                    if (!c.send_buf.empty()) {
+                        const ssize_t w = ::send(cfd, c.send_buf.data(), c.send_buf.size(), MSG_NOSIGNAL);
+                        if (w > 0) {
+                            c.send_buf.erase(c.send_buf.begin(), c.send_buf.begin() + w);
+                        } else if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                            dead.push_back(cfd);
+                        }
+                    }
+                }
+                for (int dfd : dead) {
+                    ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, dfd, nullptr);
+                    ::close(dfd);
+                    clients_.erase(dfd);
+                }
+                client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+            } else {
+                if (ev & (EPOLLERR | EPOLLHUP)) {
+                    close_client(fd);
+                    continue;
+                }
+                if (ev & EPOLLIN) {
+                    handle_read(fd);
+                }
+                if (ev & EPOLLOUT) {
+                    handle_write(fd);
+                }
+            }
+        }
+    }
+}
+
+void EpollReactor::accept_all() {
+    while (true) {
+        sockaddr_in cli_addr{};
+        socklen_t cli_len = sizeof(cli_addr);
+        const int cfd = ::accept4(listen_fd_, reinterpret_cast<sockaddr*>(&cli_addr),
+                                  &cli_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            break;
+        }
+        int nodelay = 1;
+        (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        (void)set_nonblocking(cfd);
+
+        epoll_event ev{};
+        ev.events  = EPOLLIN | EPOLLOUT | EPOLLET;
+        ev.data.fd = cfd;
+        if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, cfd, &ev) < 0) {
+            ::close(cfd);
+            continue;
+        }
+
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        ClientConn conn{};
+        conn.fd = cfd;
+        conn.recv_buf.reserve(4096);
+        conn.send_buf.reserve(4096);
+        clients_.emplace(cfd, std::move(conn));
+        client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+    }
+}
+
+void EpollReactor::close_client(int fd) {
+    std::lock_guard<std::mutex> lk(clients_mu_);
+    auto it = clients_.find(fd);
+    if (it != clients_.end()) {
+        ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+        ::close(fd);
+        clients_.erase(it);
+        client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+    }
+}
+
+void EpollReactor::handle_read(int fd) {
+    std::lock_guard<std::mutex> lk(clients_mu_);
+    auto it = clients_.find(fd);
+    if (it == clients_.end()) return;
+    ClientConn& client = it->second;
+
+    std::byte tmp[4096];
+    while (true) {
+        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n > 0) {
+            client.recv_buf.insert(client.recv_buf.end(), tmp, tmp + n);
+        } else if (n == 0) {
+            ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+            ::close(fd);
+            clients_.erase(it);
+            client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+            return;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+            ::close(fd);
+            clients_.erase(it);
+            client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+            return;
+        }
+    }
+
+    if (!client.ws_upgraded) {
+        std::string_view req(reinterpret_cast<const char*>(client.recv_buf.data()), client.recv_buf.size());
+        auto resp = build_ws_handshake_response(req);
+        if (resp.has_value()) {
+            const auto* p = reinterpret_cast<const std::byte*>(resp->data());
+            client.send_buf.insert(client.send_buf.end(), p, p + resp->size());
+            const std::size_t end_hdr = req.find("\r\n\r\n") + 4U;
+            client.recv_buf.erase(client.recv_buf.begin(), client.recv_buf.begin() + static_cast<std::ptrdiff_t>(end_hdr));
+            client.ws_upgraded = true;
+            // Flush handshake response immediately
+            const ssize_t w = ::send(fd, client.send_buf.data(), client.send_buf.size(), MSG_NOSIGNAL);
+            if (w > 0) {
+                client.send_buf.erase(client.send_buf.begin(), client.send_buf.begin() + w);
+            }
+        }
+        return;
+    }
+
+    // Parse zero-copy WebSocket binary frames
+    std::vector<std::byte> unmasked;
+    while (!client.recv_buf.empty()) {
+        auto frame_opt = parse_ws_frame(client.recv_buf);
+        if (!frame_opt.has_value()) break;
+
+        const WsParsedFrame& f = *frame_opt;
+        if (f.opcode == WsOpcode::Close) {
+            ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+            ::close(fd);
+            clients_.erase(it);
+            client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+            return;
+        } else if (f.opcode == WsOpcode::Ping) {
+            unmask_ws_payload(f.payload, f.mask_key, unmasked);
+            auto pong = encode_ws_binary_frame(unmasked, WsOpcode::Pong);
+            client.send_buf.insert(client.send_buf.end(), pong.begin(), pong.end());
+        } else if (f.opcode == WsOpcode::Binary) {
+            if (f.masked) {
+                unmask_ws_payload(f.payload, f.mask_key, unmasked);
+                handle_binary_packet(client, unmasked);
+            } else {
+                handle_binary_packet(client, f.payload);
+            }
+        }
+
+        client.recv_buf.erase(client.recv_buf.begin(),
+                              client.recv_buf.begin() + static_cast<std::ptrdiff_t>(f.consumed));
+    }
+
+    if (!client.send_buf.empty()) {
+        const ssize_t w = ::send(fd, client.send_buf.data(), client.send_buf.size(), MSG_NOSIGNAL);
+        if (w > 0) {
+            client.send_buf.erase(client.send_buf.begin(), client.send_buf.begin() + w);
+        }
+    }
+}
+
+void EpollReactor::handle_write(int fd) {
+    std::lock_guard<std::mutex> lk(clients_mu_);
+    auto it = clients_.find(fd);
+    if (it == clients_.end()) return;
+    ClientConn& client = it->second;
+    while (!client.send_buf.empty()) {
+        const ssize_t w = ::send(fd, client.send_buf.data(), client.send_buf.size(), MSG_NOSIGNAL);
+        if (w > 0) {
+            client.send_buf.erase(client.send_buf.begin(), client.send_buf.begin() + w);
+        } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        } else {
+            ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+            ::close(fd);
+            clients_.erase(it);
+            client_count_.store(static_cast<uint16_t>(clients_.size()), std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+void EpollReactor::enqueue_packet_locked(ClientConn& client, Opcode opcode, uint32_t seq,
+                                         std::span<const std::byte> payload) {
+    auto ws_frame = pack_jamt_message(opcode, seq, payload);
+    client.send_buf.insert(client.send_buf.end(), ws_frame.begin(), ws_frame.end());
+}
+
+void EpollReactor::handle_binary_packet(ClientConn& client, std::span<const std::byte> data) {
+    if (data.size() < sizeof(PacketHeader)) return;
+
+    PacketHeader hdr{};
+    std::memcpy(&hdr, data.data(), sizeof(PacketHeader));
+    if (hdr.magic != kProtocolMagic) return;
+    if (data.size() < sizeof(PacketHeader) + hdr.payload_len) return;
+
+    const auto payload = data.subspan(sizeof(PacketHeader), hdr.payload_len);
+    const auto op = static_cast<Opcode>(hdr.opcode);
+
+    if (op == Opcode::CommandOpCard && payload.size() >= sizeof(OpCardCommand)) {
+        OpCardCommand op_cmd{};
+        std::memcpy(&op_cmd, payload.data(), sizeof(op_cmd));
+        PlayerCommand cmd{};
+        cmd.astronaut_id = op_cmd.astronaut_id;
+        cmd.kind         = PlayerCmdKind::PlayOpCard;
+        cmd.arg0         = static_cast<uint8_t>(op_cmd.card_index);
+        cmd.arg1         = op_cmd.specialty_id;
+        cmd.arg2         = op_cmd.boost_mask;
+        cmd.seq          = hdr.seq;
+        (void)world_.cmd_ring.try_push(cmd);
+    } else if (op == Opcode::NackRetransmit && payload.size() >= sizeof(NackRequest)) {
+        NackRequest nack{};
+        std::memcpy(&nack, payload.data(), sizeof(nack));
+        AstronautTelemetryFrame clean{};
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            const auto& slot = retransmit_cache_[nack.bad_seq % kRetransmitCacheSize];
+            if (slot.seq == nack.bad_seq && verify_telemetry_frame(slot)) {
+                clean = slot;
+                found = true;
+            }
+        }
+        if (found) {
+            seu_nacks_recovered_.fetch_add(1, std::memory_order_relaxed);
+            enqueue_packet_locked(
+                client, Opcode::TelemetryFrame, clean.seq,
+                std::span<const std::byte>(reinterpret_cast<const std::byte*>(&clean), sizeof(clean)));
+        }
+    } else if (op == Opcode::SeekTick && payload.size() >= sizeof(SeekTickRequest)) {
+        if (seek_handler_) {
+            SeekTickRequest req{};
+            std::memcpy(&req, payload.data(), sizeof(req));
+            AstronautTelemetryFrame hist{};
+            if (seek_handler_(req.target_tick, hist)) {
+                enqueue_packet_locked(
+                    client, Opcode::SeekTickReply, hdr.seq,
+                    std::span<const std::byte>(reinterpret_cast<const std::byte*>(&hist), sizeof(hist)));
+            }
+        }
+    } else if (op == Opcode::Ping) {
+        enqueue_packet_locked(client, Opcode::Pong, hdr.seq, {});
+    }
+}
+
+void EpollReactor::broadcast_telemetry(const AstronautTelemetryFrame& clean_frame) {
+    // Store verified clean frame in retransmit cache before DONKI chaos injection
+    {
+        std::lock_guard<std::mutex> clk(cache_mu_);
+        retransmit_cache_[clean_frame.seq % kRetransmitCacheSize] = clean_frame;
+    }
+
+    if (client_count_.load(std::memory_order_relaxed) == 0U) return;
+
+    const ChaosDecision fault = chaos_.evaluate_fault(clean_frame.seq);
+    if (fault.shed_channel) {
+        return; // G5 channel shedding
+    }
+
+    AstronautTelemetryFrame wire_frame = clean_frame;
+    if (fault.inject_seu_bit) {
+        // Flip 1 bit WITHOUT recomputing CRC32C so client detects SEU and sends NackRetransmit
+        DonkiChaosEngine::apply_seu_bit_flip(wire_frame, fault.flipped_byte, fault.flipped_bit);
+    }
+
+    auto ws_bytes = pack_jamt_message(
+        Opcode::TelemetryFrame,
+        wire_frame.seq,
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(&wire_frame), sizeof(wire_frame)));
+
+    {
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        for (auto& [_, c] : clients_) {
+            if (!c.ws_upgraded) continue;
+            if (c.send_buf.size() < 65536U) {
+                c.send_buf.insert(c.send_buf.end(), ws_bytes.begin(), ws_bytes.end());
+            }
+        }
+    }
+    wake_loop();
+}
+
+void EpollReactor::broadcast_metrics(const EngineMetricsPayload& metrics) {
+    if (client_count_.load(std::memory_order_relaxed) == 0U) return;
+
+    auto ws_bytes = pack_jamt_message(
+        Opcode::EngineMetrics,
+        static_cast<uint32_t>(metrics.tick),
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(&metrics), sizeof(metrics)));
+
+    {
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        for (auto& [_, c] : clients_) {
+            if (!c.ws_upgraded) continue;
+            if (c.send_buf.size() < 65536U) {
+                c.send_buf.insert(c.send_buf.end(), ws_bytes.begin(), ws_bytes.end());
+            }
+        }
+    }
+    wake_loop();
+}
+
+} // namespace jamt
