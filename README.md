@@ -167,14 +167,9 @@ Persistent seasonal progression system managed by `src/lib/battlePass.ts` with l
 
 A secure, one-time-per-player promo code system (`/api/market/promo/route.ts` & `src/lib/marketplace.ts`):
 
-* **Anti-Duplicate Security:** Enforces one-time redemption per cadet callsign/player ID via the Neon Postgres `redeemed_promo_codes` table with an in-memory `Set<string>` fallback (`${playerId}:${normalizedCode}`).
-* **Statement Split Optimization:** All database migrations and promo verifications use separate `await sql` queries, ensuring zero `cannot insert multiple commands into a prepared statement` errors.
+* **Anti-Duplicate Security:** Enforces atomic one-time redemption per signed session via an insert-first `PRIMARY KEY (player_id, code)` constraint on `redeemed_promo_codes` (with a synchronous single-instance in-memory fallback when `DATABASE_URL` is unset).
 * **Valid Operational Codes:**
-  * `SPACEAPPS2026`: 1,000 Galaxy Coins + Free Starter Pack.
-  * `DONKI2026`: 500 Galaxy Coins + 2x Shield Packs.
-  * `MARSBASE`: 250 Galaxy Coins + 2x Liquid Oxygen Canisters.
-  * `VIPPASS`: Unlocks Five-Star General VIP entitlement + 3 Emergency Retries.
-  * `COSMIC500`: 500 Galaxy Coins.
+  * `MARS2026`: +500 Galaxy Coins (one-time per commander).
 
 ---
 
@@ -320,9 +315,8 @@ The storage adapter (`src/lib/storageAdapter.ts`) automatically detects its runt
    * Connects via `@neondatabase/serverless` using `DATABASE_URL` or `POSTGRES_URL`.
    * Provisions tables automatically using split queries: `cadet_profiles`, `active_saves`, `leaderboard_entries`, `player_wallets`, `player_inventory`, `squad_rooms`, and `redeemed_promo_codes`.
    * **Anti-Cheat Validation:** High scores submitted to the leaderboard are independently recalculated server-side from raw game vitals.
-2. **Local Fallback Tier (`localStorage`):**
-   * If database environment variables are not configured or network drops, the application falls back seamlessly to browser storage (`jat_profile_v1`, `jat_active_save_v1`, `jat_battlepass_v1`, `jat_crate_pity_v1`, `jat_planet_best_scores_v1`).
-   * Guarantees 100% offline functionality with zero UI errors or setup friction.
+2. **Local Fallback Tier (`localStorage` & single-instance in-memory fallback):**
+   * If `DATABASE_URL` is unset, server-side stores (including Battle Royale lobby state and marketplace dev fallback) fall back to single-instance process memory (`globalThis`), and client progress persists in `localStorage`. In production, configure `DATABASE_URL`, `SESSION_SECRET`, `NEXT_PUBLIC_SITE_URL`, and `STRIPE_WEBHOOK_SECRET`.
 
 ---
 
@@ -488,7 +482,7 @@ npm run start -- -p 3000
 
 ## ⚡ C++20 High-Performance Telemetry Engine (`engine/`)
 
-Alongside the Next.js frontend, the monorepo ships **`jamt-engine`**, a zero-allocation C++20 Linux systems daemon engineered to replace HTTP polling loops with a deterministic, cache-line-aligned binary WebSocket gateway—designed alongside **ChronoRing**, **BlindVault**, and **TriggerDAQ**.
+Alongside the Next.js frontend, the monorepo ships **`jamt-engine`**, a C++20 Linux systems daemon with a **zero-allocation simulation tick loop** (contiguous pre-allocated SoA vectors + lock-free SPSC rings) replacing HTTP polling loops with a cache-line-aligned binary WebSocket gateway—designed alongside **ChronoRing**, **BlindVault**, and **TriggerDAQ**. Outbound WebSocket frame encoding allocates per-broadcast buffers on the networking path.
 
 ```text
 ┌──────────────────────────────┐     64B Binary Frames (ws.binaryType="arraybuffer")
@@ -518,7 +512,9 @@ Alongside the Next.js frontend, the monorepo ships **`jamt-engine`**, a zero-all
 
 ### Measured `jamt-bench` Load Results (10,000 Concurrent Astronauts)
 
-Executed on Linux x86_64 (`g++ 13.3.0 -O3 -msse4.2 -Wall -Wextra -Werror`) with **250 16-player Battle Royale lobbies (4,000 BR players) + 6,000 Mars survival runs** and **232.9M commands** pushed through the lock-free SPSC `cmd_ring`:
+Executed on Linux x86_64 (`g++ 13.3.0 -O3 -msse4.2 -Wall -Wextra -Werror`) with **250 16-player Battle Royale lobbies (4,000 BR players) + 6,000 Mars survival runs** and **232.9M commands** pushed through the lock-free SPSC `cmd_ring`.
+
+> **Benchmark Scope:** `jamt-bench` measures the in-memory SoA simulation tick, lock-free SPSC `cmd_ring`/`hazard_ring` drain, Battle Royale storm shrink math, and SSE4.2 CRC32C telemetry framing. It does **not** include kernel TCP/TLS socket I/O, WebSocket framing across 10k live sockets, or disk `fdatasync` latency.
 
 | Metric | Measured Result | Gate |
 | :--- | :---: | :---: |
