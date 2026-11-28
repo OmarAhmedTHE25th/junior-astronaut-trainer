@@ -185,6 +185,21 @@ export default function EarthImpactTriangulation() {
 
   const foundCount = useMemo(() => sites.filter((s) => s.found).length, [sites]);
 
+  // Active placed beacons on the board
+  const activeBeacons = useMemo(() => {
+    const list: { r: number; c: number; coordStr: string }[] = [];
+    grid.forEach((rowArr, r) => {
+      rowArr.forEach((colCell, c) => {
+        if (colCell.beacon) {
+          list.push({ r, c, coordStr: `${COLS[c]}${r + 1}` });
+        }
+      });
+    });
+    return list;
+  }, [grid]);
+
+  const beaconCount = activeBeacons.length;
+
   // Minimum Chebyshev distance to any unfound impact site
   const getMinDistanceToUnfound = useCallback(
     (r: number, c: number, currentSites: ImpactSite[]) => {
@@ -200,65 +215,172 @@ export default function EarthImpactTriangulation() {
     []
   );
 
-  // Handle cell click in Scan or Beacon mode
-  const handleCellClick = (r: number, c: number) => {
-    if (gameState !== 'playing') return;
-    const cell = grid[r][c];
-    if (cell.scanned || cell.isImpact) return; // Already revealed
+  // All-or-Nothing Lock In & Evacuation Verification
+  const handleLockInAndEvacuate = () => {
+    if (gameState !== 'playing' || isGameOverRef.current) return;
+    if (beaconCount !== 3) return;
 
-    const coordStr = `${COLS[c]}${r + 1}`;
+    // Check all 3 beacon coordinates against the 3 hidden impact sites
+    const matchedSites: ImpactSite[] = [];
+    const matchedBeacons: { r: number; c: number; coordStr: string }[] = [];
+    const wrongBeacons: { r: number; c: number; coordStr: string }[] = [];
 
-    if (mode === 'beacon') {
-      // Evacuation Beacon Mode
-      playSyntheticRadarTone('beacon');
-      const hitSite = sites.find((s) => s.row === r && s.col === c && !s.found);
-
-      if (hitSite) {
-        // Direct Beacon Target Lock!
-        playSyntheticRadarTone('lock');
-        playSuccess();
-        const updatedSites = sites.map((s) => (s.id === hitSite.id ? { ...s, found: true } : s));
-        setSites(updatedSites);
-        setBeaconBonus((prev) => prev + 300);
-
-        const newGrid = grid.map((rowArr, ri) =>
-          rowArr.map((colCell, ci) => {
-            if (ri === r && ci === c) {
-              return {
-                ...colCell,
-                scanned: true,
-                beacon: true,
-                isImpact: true,
-                impactSite: hitSite,
-                heat: 'DIRECT' as const,
-                distance: 0,
-              };
-            }
-            return colCell;
-          })
-        );
-        setGrid(newGrid);
-        setLastTelemetry(`🎯 BEACON LOCK AT ${coordStr}! Evacuation corridor established over ${hitSite.name} (+300 Precision Pts)!`);
-
-        checkGameOutcome(updatedSites, scansRemaining, beaconBonus + 300);
+    for (const b of activeBeacons) {
+      const site = sites.find((s) => s.row === b.r && s.col === b.c);
+      if (site && !matchedSites.some((ms) => ms.id === site.id)) {
+        matchedSites.push(site);
+        matchedBeacons.push(b);
       } else {
-        // Beacon placed on non-impact site
-        const newGrid = grid.map((rowArr, ri) =>
-          rowArr.map((colCell, ci) => {
-            if (ri === r && ci === c) {
-              return { ...colCell, beacon: !colCell.beacon };
-            }
-            return colCell;
-          })
-        );
-        setGrid(newGrid);
-        setLastTelemetry(`🚨 Evacuation Beacon placed at ${coordStr}. No direct seismic anomaly registered.`);
+        wrongBeacons.push(b);
       }
+    }
+
+    if (matchedSites.length === 3) {
+      // All 3 match! Victory!
+      isGameOverRef.current = true;
+      playSyntheticRadarTone('win');
+      playSuccess();
+
+      // Reveal all 3 in the grid
+      const newGrid = grid.map((rowArr, ri) =>
+        rowArr.map((colCell, ci) => {
+          const matchedSite = sites.find((s) => s.row === ri && s.col === ci);
+          if (matchedSite) {
+            return {
+              ...colCell,
+              beacon: true,
+              isImpact: true,
+              scanned: true,
+              impactSite: matchedSite,
+              heat: 'DIRECT' as const,
+              distance: 0,
+            };
+          }
+          return colCell;
+        })
+      );
+      setGrid(newGrid);
+      setSites(sites.map((s) => ({ ...s, found: true })));
+
+      const baseScore = 650 + scansRemaining * 60 + 300;
+      const earnedScore = isTimed ? Math.min(1250, Math.round(baseScore * 1.3)) : Math.min(1100, baseScore);
+
+      setLastTelemetry('🎯 PERFECT TRIANGULATION! All 3 kinetic bolide sites verified by evacuation array! Commencing recovery (+300 Precision Pts).');
+
+      setTimeout(() => {
+        dispatch({
+          type: 'COMPLETE_MINIGAME',
+          victory: true,
+          score: earnedScore,
+          solsCompleted: 30,
+          summaryLog: `TDRS Orbital Triangulation success! All 3 kinetic impact fragments locked via synchronized evacuation beacons with ${scansRemaining} scans remaining${isTimed ? ' (Blitz Multiplier Applied)' : ''}. Earned ${earnedScore} PTS.`,
+        });
+      }, 700);
       return;
     }
 
-    // Scan Mode: Consumes 1 scan
+    // 1 or more beacons are wrong: False-alarm penalty (-2 Radar Scans)
+    playSyntheticRadarTone('error');
+    playAlert(2);
+    const nextScans = scansRemaining - 2;
+    setScansRemaining(Math.max(0, nextScans));
+
+    // Clear wrong beacons, keep matching beacons on the board
+    const newGrid = grid.map((rowArr, ri) =>
+      rowArr.map((colCell, ci) => {
+        const isWrong = wrongBeacons.some((wb) => wb.r === ri && wb.c === ci);
+        if (isWrong) {
+          return { ...colCell, beacon: false };
+        }
+        return colCell;
+      })
+    );
+    setGrid(newGrid);
+
+    // Defeat if scans drop to 0 or on Hard/Timed mode
+    const isHardOrTimed = isTimed || state.difficulty === 'pioneer';
+    if (nextScans <= 0 || isHardOrTimed) {
+      isGameOverRef.current = true;
+      setLastTelemetry(`💥 TRIANGULATION FAILED — ${matchedSites.length}/3 SITES MATCHED (-2 SCANS)! ${isHardOrTimed && nextScans > 0 ? 'Strict operational protocol collapsed.' : 'Scan budget depleted.'} Mission aborted.`);
+      const partialScore = matchedSites.length * 100;
+      setTimeout(() => {
+        dispatch({
+          type: 'COMPLETE_MINIGAME',
+          victory: false,
+          score: partialScore,
+          solsCompleted: 15,
+          summaryLog: `Orbital satellite scan budget depleted by false evacuation beacon triangulation. ${3 - matchedSites.length} bolide fragment(s) remained uncontained. Evacuation window expired.`,
+        });
+      }, 700);
+      return;
+    }
+
+    setLastTelemetry(`⚠️ TRIANGULATION FAILED — ${matchedSites.length}/3 SITES MATCHED (-2 SCANS)! ${wrongBeacons.length} false beacon(s) cleared.`);
+  };
+
+  // Handle cell click in Scan or Beacon mode
+  const handleCellClick = (r: number, c: number) => {
+    if (gameState !== 'playing' || isGameOverRef.current) return;
+    const cell = grid[r][c];
+    const coordStr = `${COLS[c]}${r + 1}`;
+
+    if (mode === 'beacon') {
+      // 1. If clicking an existing beacon, recall/remove it
+      if (cell.beacon) {
+        playSyntheticRadarTone('beacon');
+        const newGrid = grid.map((rowArr, ri) =>
+          rowArr.map((colCell, ci) => {
+            if (ri === r && ci === c) {
+              return { ...colCell, beacon: false };
+            }
+            return colCell;
+          })
+        );
+        setGrid(newGrid);
+        setLastTelemetry(`🚨 Evacuation Beacon recalled from ${coordStr} (${beaconCount - 1}/3 active).`);
+        return;
+      }
+
+      // 2. Prevent placing beacon on already locked impact site
+      if (cell.isImpact) {
+        setLastTelemetry(`🎯 ${coordStr} already verified as direct impact lock.`);
+        return;
+      }
+
+      // 3. Strict 3-beacon cap: if already 3, do not place 4th and show warning
+      if (beaconCount >= 3) {
+        playSyntheticRadarTone('error');
+        playAlert(1);
+        setLastTelemetry(`⚠️ MAX 3 BEACONS DEPLOYED — Recall an existing beacon to re-assign coordinates.`);
+        return;
+      }
+
+      // 4. Deploy beacon: do NOT reveal hit or miss! Keep target hit/miss status completely hidden!
+      playSyntheticRadarTone('beacon');
+      const newGrid = grid.map((rowArr, ri) =>
+        rowArr.map((colCell, ci) => {
+          if (ri === r && ci === c) {
+            return { ...colCell, beacon: true };
+          }
+          return colCell;
+        })
+      );
+      setGrid(newGrid);
+      const newCount = beaconCount + 1;
+      setLastTelemetry(
+        `🚨 Evacuation Beacon deployed at ${coordStr} (${newCount}/3 active). ${
+          newCount === 3
+            ? 'Triad complete! Click "LOCK IN & EVACUATE (3/3)" to verify.'
+            : 'Deploy 3 beacons to triangulate coordinates.'
+        }`
+      );
+      return;
+    }
+
+    // ── Scan Mode (Burns 1 Radar Scan) ──
+    if (cell.scanned || cell.isImpact) return; // Already revealed by radar
     if (scansRemaining <= 0) return;
+
     const nextScans = scansRemaining - 1;
     setScansRemaining(nextScans);
     playSyntheticRadarTone('ping');
@@ -398,14 +520,14 @@ export default function EarthImpactTriangulation() {
               <div className="p-3 rounded-xl bg-black/50 border border-white/10 space-y-1">
                 <span className="font-mono font-bold text-amber-400 block">🕹️ CONTROLS:</span>
                 <span className="text-starlight/90 leading-snug block">
-                  Click/tap grid coordinates to ping radar pulse. Read HOT/WARM/COLD thermal distance indicators to zero in on targets. Switch to Beacon mode to lock direct evacuation coordinates.
+                  Click/tap grid coordinates to ping radar pulse. Read HOT/WARM/COLD thermal distance indicators to zero in on targets. Switch to Beacon mode to lock direct evacuation coordinates (max 3, click to recall).
                 </span>
               </div>
 
               <div className="p-3 rounded-xl bg-black/50 border border-white/10 space-y-1">
                 <span className="font-mono font-bold text-rose-400 block">⚠️ HOW YOU LOSE:</span>
                 <span className="text-starlight/90 leading-snug block">
-                  Exhaust all 8 radar scans without finding all 3 fragments, or run out of time in Timed Blitz mode.
+                  Exhaust all radar scans without finding all 3 fragments, fail a Lock In &amp; Evacuate check (-2 scan penalty), or run out of time in Timed Blitz mode.
                 </span>
               </div>
             </div>
@@ -493,7 +615,7 @@ export default function EarthImpactTriangulation() {
                 : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
             }`}
           >
-            <span>🚨</span> Evacuation Beacon (+300 pts if hit)
+            <span>🚨</span> Evacuation Beacon ({beaconCount}/3)
           </button>
         </div>
 
@@ -503,6 +625,37 @@ export default function EarthImpactTriangulation() {
           <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded bg-amber-500/80 inline-block" /> WARM (2-3 tiles)</span>
           <span className="flex items-center gap-1"><span className="w-2.5 h-2.5 rounded bg-blue-500/80 inline-block" /> COLD (4+ tiles)</span>
         </div>
+      </div>
+
+      {/* ── EVACUATION BEACON LOCK-IN CONFIRMATION BAR ── */}
+      <div className="w-full flex flex-wrap items-center justify-between gap-3 p-3 rounded-2xl bg-black/60 border border-amber-500/40 shadow-inner">
+        <div className="flex items-center gap-2 text-xs">
+          <span className="text-amber-400 font-bold font-mono">🚨 EVACUATION TRIAD:</span>
+          <span className="text-starlight/80 font-mono">
+            {beaconCount === 3 ? (
+              <span className="text-emerald-400 font-bold">3/3 Beacons Deployed — Ready to verify!</span>
+            ) : (
+              <span>{beaconCount}/3 Deployed (Place 3 beacons to triangulate)</span>
+            )}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={handleLockInAndEvacuate}
+          disabled={beaconCount !== 3 || isGameOverRef.current}
+          className={`
+            px-4 py-2 rounded-xl font-heading font-black text-xs uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer
+            ${
+              beaconCount === 3
+                ? 'bg-gradient-to-r from-amber-400 via-amber-300 to-emerald-400 text-slate-950 shadow-[0_0_20px_rgba(251,191,36,0.6)] animate-pulse hover:scale-105 active:scale-95'
+                : 'bg-slate-800 text-slate-500 border border-slate-700/60 cursor-not-allowed opacity-60'
+            }
+          `}
+          title={beaconCount === 3 ? 'Verify all 3 evacuation beacon coordinates' : 'Deploy all 3 beacons first'}
+        >
+          <span>🚀</span>
+          <span>LOCK IN &amp; EVACUATE ({beaconCount}/3)</span>
+        </button>
       </div>
 
       {/* ── 8x8 RADAR GRID VIEWPORT ── */}
@@ -573,13 +726,13 @@ export default function EarthImpactTriangulation() {
                   key={`${r}-${c}`}
                   type="button"
                   onClick={() => handleCellClick(r, c)}
-                  disabled={cell.isImpact || cell.scanned}
+                  disabled={(cell.isImpact || cell.scanned) && !cell.beacon}
                   className={`
                     aspect-square w-full min-w-[44px] sm:min-w-[56px] flex flex-col items-center justify-center rounded-xl border transition-all duration-150 p-1 relative cursor-pointer
                     ${cellBg}
-                    ${cell.isImpact || cell.scanned ? 'cursor-default' : 'active:scale-95'}
+                    ${(cell.isImpact || cell.scanned) && !cell.beacon ? 'cursor-default' : 'active:scale-95'}
                   `}
-                  title={`Coordinate ${coordStr}`}
+                  title={cell.beacon ? `Coordinate ${coordStr} (Beacon deployed — click to recall)` : `Coordinate ${coordStr}`}
                 >
                   {content}
                 </button>
