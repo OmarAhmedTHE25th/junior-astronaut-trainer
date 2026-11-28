@@ -7,6 +7,7 @@ import type {
   SquadRole,
   TacticalCommsMessage,
 } from './matchmakingTypes';
+import { getBinaryTelemetryClient } from './binaryTelemetryClient';
 
 export interface RealtimeClientOptions {
   matchId: string;
@@ -45,6 +46,15 @@ export class SquadRealtimeClient {
 
   private connect(): void {
     if (typeof window === 'undefined' || this.isDestroyed) return;
+
+    // Prefer the zero-copy C++20 binary WebSocket telemetry engine when configured and live
+    const binaryClient = getBinaryTelemetryClient();
+    if (process.env.NEXT_PUBLIC_ENGINE_WS_URL) {
+      binaryClient.connect();
+      if (binaryClient.isConnected()) {
+        return;
+      }
+    }
 
     try {
       // Connect to Server-Sent Events (SSE) route
