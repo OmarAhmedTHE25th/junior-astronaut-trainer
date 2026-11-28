@@ -9,6 +9,7 @@ import {
   type SabotageSlug,
   type SabotagePaymentType,
 } from '@/lib/sabotageTypes';
+import { getBinaryTelemetryClient } from '@/lib/binaryTelemetryClient';
 
 interface RivalTelemetryBarProps {
   tournamentId: string;
@@ -58,6 +59,8 @@ export default function RivalTelemetryBar({
     let isMounted = true;
 
     const fetchRivalTelemetry = async () => {
+      // Skip redundant HTTP polling when C++20 binary WebSocket stream is active
+      if (getBinaryTelemetryClient().isConnected()) return;
       try {
         const res = await fetch(
           `/api/tournaments/${tournamentId}/rival?matchId=${matchId}&entrantId=${entrantId}&sol=${currentSol}`
