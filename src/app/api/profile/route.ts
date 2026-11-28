@@ -1,27 +1,31 @@
-// ─── Cadet Profile API Route Handler ───
-// Neon Serverless Postgres backed with local in-memory fallback.
+// ─── Cadet Profile API Route Handler (Session-Bound) ───
+// All reads, updates, and destructive deletes are bound exclusively to the
+// signed HttpOnly session cookie.
 
 import { NextRequest, NextResponse } from 'next/server';
 import { getCloudProfile, saveCloudProfile, deleteCadetCloudData, isNeonConfigured } from '@/lib/storageAdapter';
+import { getSession, getOrCreateSession, attachSessionCookie } from '@/lib/session';
 import type { CadetProfile } from '@/lib/types';
 
 export async function GET(request: NextRequest) {
   try {
-    const { searchParams } = new URL(request.url);
-    const cadetId = searchParams.get('cadetId');
-
-    if (!cadetId) {
-      return NextResponse.json({ success: false, error: 'Missing cadetId' }, { status: 400 });
+    const session = getSession(request);
+    if (!session) {
+      return NextResponse.json({ success: false, error: 'Authentication required' }, { status: 401 });
     }
 
-    const profile = await getCloudProfile(cadetId);
+    const profile = await getCloudProfile(session.playerId);
     if (!profile) {
       return NextResponse.json({ success: false, error: 'Profile not found' }, { status: 404 });
     }
 
     return NextResponse.json({
       success: true,
-      profile,
+      profile: {
+        ...profile,
+        cadetId: session.publicHandle, // Never echo internal secret ID
+        publicHandle: session.publicHandle,
+      },
       isCloud: isNeonConfigured(),
     });
   } catch (err) {
@@ -32,20 +36,38 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
+    const session = getOrCreateSession(request);
     const body = await request.json();
     const { profile } = body as { profile?: CadetProfile };
 
-    if (!profile || !profile.cadetId || !profile.callsign) {
-      return NextResponse.json({ success: false, error: 'Invalid profile payload' }, { status: 400 });
+    if (!profile || !profile.callsign) {
+      return attachSessionCookie(
+        NextResponse.json({ success: false, error: 'Invalid profile payload' }, { status: 400 }),
+        session
+      );
     }
 
-    await saveCloudProfile(profile);
+    // Bind profile exclusively to the session owner (ignore any client-supplied cadetId)
+    const boundProfile: CadetProfile = {
+      ...profile,
+      cadetId: session.playerId,
+      callsign: profile.callsign.trim().toUpperCase().slice(0, 16),
+    };
 
-    return NextResponse.json({
-      success: true,
-      profile,
-      isCloud: isNeonConfigured(),
-    });
+    await saveCloudProfile(boundProfile);
+
+    return attachSessionCookie(
+      NextResponse.json({
+        success: true,
+        profile: {
+          ...boundProfile,
+          cadetId: session.publicHandle,
+          publicHandle: session.publicHandle,
+        },
+        isCloud: isNeonConfigured(),
+      }),
+      session
+    );
   } catch (err) {
     console.error('Error updating cadet profile:', err);
     return NextResponse.json({ success: false, error: 'Failed to save cadet profile' }, { status: 500 });
@@ -54,25 +76,20 @@ export async function POST(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    const { searchParams } = new URL(request.url);
-    let cadetId = searchParams.get('cadetId');
-
-    if (!cadetId) {
-      try {
-        const body = await request.json();
-        cadetId = body?.cadetId;
-      } catch {}
+    // Destructive route strictly requires an existing verified session cookie
+    const session = getSession(request);
+    if (!session) {
+      return NextResponse.json(
+        { success: false, error: 'Verified session required to delete profile' },
+        { status: 401 }
+      );
     }
 
-    if (!cadetId) {
-      return NextResponse.json({ success: false, error: 'Missing cadetId' }, { status: 400 });
-    }
-
-    await deleteCadetCloudData(cadetId);
+    await deleteCadetCloudData(session.playerId);
 
     return NextResponse.json({
       success: true,
-      message: `Cadet data for ${cadetId} purged from cloud storage.`,
+      message: `Cadet data for ${session.publicHandle} purged from cloud storage.`,
       isCloud: isNeonConfigured(),
     });
   } catch (err) {
