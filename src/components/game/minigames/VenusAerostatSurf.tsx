@@ -2,7 +2,7 @@
 
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { useGame } from '../GameProvider';
-import { useSound } from '@/lib/sound';
+import { useSound, playTone } from '@/lib/sound';
 
 interface AcidCloud {
   id: number;
@@ -51,6 +51,7 @@ export default function VenusAerostatSurf() {
 
   const hullRef = useRef<number>(hasAegisHullMatrix ? 135 : 100);
   const scoreRef = useRef<number>(0);
+  const timeRemainingRef = useRef<number>((isTimed ? 30 : 45) + (hasChronoStabilizer ? 10 : 0));
   const isPressingRef = useRef<boolean>(false);
   const isGameOverRef = useRef<boolean>(false);
 
@@ -76,47 +77,13 @@ export default function VenusAerostatSurf() {
   const particlesRef = useRef<Particle[]>([]);
   const nextEntityIdRef = useRef<number>(1);
 
-  // Sound synthesis
+  // Sound synthesis via shared AudioContext
   const playSizzleSound = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(320, now);
-      osc.frequency.exponentialRampToValueAtTime(80, now + 0.2);
-      gain.gain.setValueAtTime(0.25, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.2);
-      osc.start(now);
-      osc.stop(now + 0.2);
-    } catch {}
+    playTone(320, 80, 0.2, 'sawtooth', 0.22);
   }, []);
 
   const playChimeSound = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(880, now);
-      osc.frequency.setValueAtTime(1320, now + 0.08);
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.22);
-      osc.start(now);
-      osc.stop(now + 0.22);
-    } catch {}
+    playTone(880, 1320, 0.2, 'sine', 0.18);
   }, []);
 
   const finishGame = useCallback((victory: boolean) => {
@@ -174,12 +141,13 @@ export default function VenusAerostatSurf() {
       if (isGameOverRef.current) return;
 
       setTimeRemaining((prev) => {
+        const next = prev <= 1 ? 0 : prev - 1;
+        timeRemainingRef.current = next;
         if (prev <= 1) {
           playSuccess();
           finishGame(true);
-          return 0;
         }
-        return prev - 1;
+        return next;
       });
     }, 1000);
 
@@ -228,64 +196,66 @@ export default function VenusAerostatSurf() {
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // ── 3. Aerostat Physics & Heaters ──
+      // ── 3. Aerostat Physics & Heaters (gated behind gameState === 'playing') ──
       const aero = aerostatRef.current;
-      if (isPressingRef.current) {
-        // Fire thermal buoyancy heaters
-        aero.vy -= 0.38;
-        aero.rotation = Math.max(-0.25, aero.rotation - 0.02);
+      if (gameState === 'playing' && !isGameOverRef.current) {
+        if (isPressingRef.current) {
+          // Fire thermal buoyancy heaters
+          aero.vy -= 0.38;
+          aero.rotation = Math.max(-0.25, aero.rotation - 0.02);
 
-        // Burner exhaust particles
-        particlesRef.current.push({
-          x: aero.x - 12,
-          y: aero.y + 10,
-          vx: -Math.random() * 3 - 2,
-          vy: Math.random() * 2 + 1,
-          alpha: 1,
-          color: Math.random() > 0.5 ? '#f59e0b' : '#ef4444',
-          size: Math.random() * 3 + 2,
-        });
-      } else {
-        // Gravity descent & venting ballast
-        aero.vy += 0.26;
-        aero.rotation = Math.min(0.25, aero.rotation + 0.02);
-      }
+          // Burner exhaust particles
+          particlesRef.current.push({
+            x: aero.x - 12,
+            y: aero.y + 10,
+            vx: -Math.random() * 3 - 2,
+            vy: Math.random() * 2 + 1,
+            alpha: 1,
+            color: Math.random() > 0.5 ? '#f59e0b' : '#ef4444',
+            size: Math.random() * 3 + 2,
+          });
+        } else {
+          // Gravity descent & venting ballast
+          aero.vy += 0.26;
+          aero.rotation = Math.min(0.25, aero.rotation + 0.02);
+        }
 
-      aero.vy *= 0.94; // atmospheric drag
-      aero.y += aero.vy;
+        aero.vy *= 0.94; // atmospheric drag
+        aero.y += aero.vy;
 
-      // Bound within canvas
-      if (aero.y < 20) {
-        aero.y = 20;
-        aero.vy = 0;
-      }
-      if (aero.y > H - 25) {
-        aero.y = H - 25;
-        aero.vy = 0;
-      }
+        // Bound within canvas
+        if (aero.y < 20) {
+          aero.y = 20;
+          aero.vy = 0;
+        }
+        if (aero.y > H - 25) {
+          aero.y = H - 25;
+          aero.vy = 0;
+        }
 
-      // Calculate simulated altitude (50km to 65km)
-      const currentAlt = 65 - ((aero.y - 20) / (H - 45)) * 20;
-      setAltitudeKm(Number(currentAlt.toFixed(1)));
+        // Calculate simulated altitude (50km to 65km)
+        const currentAlt = 65 - ((aero.y - 20) / (H - 45)) * 20;
+        setAltitudeKm(Number(currentAlt.toFixed(1)));
 
-      // Out of safe corridor penalty
-      if (aero.y < safeTop || aero.y > safeBottom) {
-        hullRef.current = Math.max(0, hullRef.current - 0.12);
-        setHull(Math.round(hullRef.current));
-        if (Math.random() < 0.05) playAlert(1);
-        if (hullRef.current <= 0) finishGame(false);
-      }
+        // Out of safe corridor penalty
+        if (aero.y < safeTop || aero.y > safeBottom) {
+          hullRef.current = Math.max(0, hullRef.current - 0.12);
+          setHull(Math.round(hullRef.current));
+          if (Math.random() < 0.05) playAlert(1);
+          if (hullRef.current <= 0) finishGame(false);
+        }
 
-      // Passive score for smooth flying
-      scoreTickTimer++;
-      if (scoreTickTimer >= 15 && !isGameOverRef.current && gameState === 'playing') {
-        scoreTickTimer = 0;
-        scoreRef.current += 3;
-        setScore(scoreRef.current);
+        // Passive score for smooth flying
+        scoreTickTimer++;
+        if (scoreTickTimer >= 15) {
+          scoreTickTimer = 0;
+          scoreRef.current += 3;
+          setScore(scoreRef.current);
+        }
       }
 
       // ── 4. Spawn Obstacles & Telemetry Orbs ──
-      const isFinalStretch = timeRemaining <= 15;
+      const isFinalStretch = timeRemainingRef.current <= 15;
       spawnTimer += isFinalStretch ? 2 : 1;
       if (spawnTimer >= 36 && !isGameOverRef.current && gameState === 'playing') {
         spawnTimer = 0;
@@ -480,7 +450,7 @@ export default function VenusAerostatSurf() {
 
     animId = requestAnimationFrame(gameLoop);
     return () => cancelAnimationFrame(animId);
-  }, [finishGame, playAlert, playChimeSound, playSizzleSound, gameState, timeRemaining]);
+  }, [finishGame, playAlert, playChimeSound, playSizzleSound, gameState]);
 
   return (
     <div className="relative w-full max-w-4xl mx-auto flex flex-col items-center gap-3 p-3 sm:p-5 rounded-3xl bg-[#140e04]/95 border-2 border-amber-500/50 shadow-[0_0_40px_rgba(245,158,11,0.25)] text-white font-mono animate-slide-up select-none overflow-hidden">

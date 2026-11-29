@@ -2,7 +2,7 @@
 
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { useGame } from '../GameProvider';
-import { useSound } from '@/lib/sound';
+import { useSound, playTone } from '@/lib/sound';
 
 interface Diamond {
   id: number;
@@ -75,47 +75,13 @@ export default function UranusDiamondHarvester() {
   const particlesRef = useRef<Particle[]>([]);
   const nextEntityIdRef = useRef<number>(1);
 
-  // Sound synthesis
+  // Sound synthesis via shared AudioContext
   const playDiamondDing = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(1046.5, now);
-      osc.frequency.setValueAtTime(1318.5, now + 0.08);
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.22);
-      osc.start(now);
-      osc.stop(now + 0.22);
-    } catch {}
+    playTone(1046.5, 1318.5, 0.2, 'triangle', 0.18);
   }, []);
 
   const playLightningZap = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(220, now);
-      osc.frequency.setValueAtTime(80, now + 0.15);
-      gain.gain.setValueAtTime(0.3, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.2);
-      osc.start(now);
-      osc.stop(now + 0.2);
-    } catch {}
+    playTone(220, 80, 0.18, 'sawtooth', 0.25);
   }, []);
 
   const finishGame = useCallback((victory: boolean) => {
@@ -231,47 +197,49 @@ export default function UranusDiamondHarvester() {
       const scoopW = 60;
       const scoopH = 18;
 
-      // ── 3. Spawn Falling Diamonds ──
-      spawnTimer++;
-      if (spawnTimer >= 22 && !isGameOverRef.current) {
-        spawnTimer = 0;
-        diamondsListRef.current.push({
-          id: nextEntityIdRef.current++,
-          x: Math.random() * (W - 80) + 40,
-          y: -20,
-          radius: Math.random() * 5 + 10,
-          speed: Math.random() * 2 + 4.2,
-          rotation: 0,
-          rotSpeed: (Math.random() - 0.5) * 0.08,
-          value: 30,
-        });
-
-        // Static corkscrew bursts
-        if (Math.random() < 0.35) {
-          staticBurstsRef.current.push({
+      // ── 3. Spawn Falling Diamonds (gated behind gameState === 'playing') ──
+      if (gameState === 'playing' && !isGameOverRef.current) {
+        spawnTimer++;
+        if (spawnTimer >= 22) {
+          spawnTimer = 0;
+          diamondsListRef.current.push({
             id: nextEntityIdRef.current++,
             x: Math.random() * (W - 80) + 40,
             y: -20,
-            radius: 14,
-            speed: 5.2,
+            radius: Math.random() * 5 + 10,
+            speed: Math.random() * 2 + 4.2,
+            rotation: 0,
+            rotSpeed: (Math.random() - 0.5) * 0.08,
+            value: 30,
+          });
+
+          // Static corkscrew bursts
+          if (Math.random() < 0.35) {
+            staticBurstsRef.current.push({
+              id: nextEntityIdRef.current++,
+              x: Math.random() * (W - 80) + 40,
+              y: -20,
+              radius: 14,
+              speed: 5.2,
+            });
+          }
+        }
+
+        // ── 4. Spawn 98-Degree Sideways Lightning (Tilted Magnetosphere) ──
+        lightningTimer++;
+        if (lightningTimer >= 65) {
+          lightningTimer = 0;
+          playLightningZap();
+          lightningRef.current.push({
+            id: nextEntityIdRef.current++,
+            y: Math.random() * (H - 120) + 40,
+            startX: 0,
+            endX: W,
+            alpha: 1,
+            active: true,
+            duration: 18,
           });
         }
-      }
-
-      // ── 4. Spawn 98-Degree Sideways Lightning (Tilted Magnetosphere) ──
-      lightningTimer++;
-      if (lightningTimer >= 65 && !isGameOverRef.current) {
-        lightningTimer = 0;
-        playLightningZap();
-        lightningRef.current.push({
-          id: nextEntityIdRef.current++,
-          y: Math.random() * (H - 120) + 40,
-          startX: 0,
-          endX: W,
-          alpha: 1,
-          active: true,
-          duration: 18,
-        });
       }
 
       // ── 5. Update & Draw Sideways Lightning ──
