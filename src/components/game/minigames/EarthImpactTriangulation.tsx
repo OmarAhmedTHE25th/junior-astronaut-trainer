@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useGame } from '../GameProvider';
-import { useSound } from '@/lib/sound';
+import { useSound, playTone } from '@/lib/sound';
 
 interface ImpactSite {
   id: 'core' | 'frag_alpha' | 'frag_beta';
@@ -27,63 +27,19 @@ const GRID_SIZE = 8;
 const INITIAL_SCANS = 8;
 const COLS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 
-// Play synthetic Web Audio tones for rich radar feedback
+// Play synthetic Web Audio tones via shared AudioContext
 function playSyntheticRadarTone(type: 'ping' | 'lock' | 'beacon' | 'error' | 'win') {
-  if (typeof window === 'undefined') return;
-  try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-
-    const now = ctx.currentTime;
-    if (type === 'ping') {
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(880, now);
-      osc.frequency.exponentialRampToValueAtTime(440, now + 0.15);
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.15);
-      osc.start(now);
-      osc.stop(now + 0.15);
-    } else if (type === 'lock') {
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(523.25, now); // C5
-      osc.frequency.setValueAtTime(659.25, now + 0.1); // E5
-      osc.frequency.setValueAtTime(783.99, now + 0.2); // G5
-      gain.gain.setValueAtTime(0.25, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.35);
-      osc.start(now);
-      osc.stop(now + 0.35);
-    } else if (type === 'beacon') {
-      osc.type = 'square';
-      osc.frequency.setValueAtTime(1046.5, now);
-      gain.gain.setValueAtTime(0.15, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.12);
-      osc.start(now);
-      osc.stop(now + 0.12);
-    } else if (type === 'error') {
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(220, now);
-      osc.frequency.linearRampToValueAtTime(110, now + 0.2);
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.2);
-      osc.start(now);
-      osc.stop(now + 0.2);
-    } else if (type === 'win') {
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(440, now);
-      osc.frequency.setValueAtTime(554.37, now + 0.12);
-      osc.frequency.setValueAtTime(659.25, now + 0.24);
-      osc.frequency.setValueAtTime(880, now + 0.36);
-      gain.gain.setValueAtTime(0.3, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.6);
-      osc.start(now);
-      osc.stop(now + 0.6);
-    }
-  } catch {}
+  if (type === 'ping') {
+    playTone(880, 440, 0.15, 'sine', 0.18);
+  } else if (type === 'lock') {
+    playTone(523.25, 783.99, 0.3, 'triangle', 0.22);
+  } else if (type === 'beacon') {
+    playTone(1046.5, 1046.5, 0.12, 'square', 0.14);
+  } else if (type === 'error') {
+    playTone(220, 110, 0.2, 'sawtooth', 0.18);
+  } else if (type === 'win') {
+    playTone(440, 880, 0.45, 'sine', 0.25);
+  }
 }
 
 export default function EarthImpactTriangulation() {
@@ -199,6 +155,8 @@ export default function EarthImpactTriangulation() {
   }, [grid]);
 
   const beaconCount = activeBeacons.length;
+  const neededBeacons = Math.max(0, 3 - foundCount);
+  const canLockIn = neededBeacons > 0 && beaconCount === neededBeacons && !isGameOverRef.current;
 
   // Minimum Chebyshev distance to any unfound impact site
   const getMinDistanceToUnfound = useCallback(
@@ -215,31 +173,34 @@ export default function EarthImpactTriangulation() {
     []
   );
 
-  // All-or-Nothing Lock In & Evacuation Verification
+  // All-or-Nothing Lock In & Evacuation Verification (supports 0, 1, or 2 already-pinged sites)
   const handleLockInAndEvacuate = () => {
     if (gameState !== 'playing' || isGameOverRef.current) return;
-    if (beaconCount !== 3) return;
+    if (neededBeacons <= 0 || beaconCount !== neededBeacons) return;
 
-    // Check all 3 beacon coordinates against the 3 hidden impact sites
+    const unfoundSites = sites.filter((s) => !s.found);
     const matchedSites: ImpactSite[] = [];
-    const matchedBeacons: { r: number; c: number; coordStr: string }[] = [];
     const wrongBeacons: { r: number; c: number; coordStr: string }[] = [];
 
     for (const b of activeBeacons) {
-      const site = sites.find((s) => s.row === b.r && s.col === b.c);
+      const site = unfoundSites.find((s) => s.row === b.r && s.col === b.c);
       if (site && !matchedSites.some((ms) => ms.id === site.id)) {
         matchedSites.push(site);
-        matchedBeacons.push(b);
       } else {
         wrongBeacons.push(b);
       }
     }
 
-    if (matchedSites.length === 3) {
-      // All 3 match! Victory!
+    const totalMatched = foundCount + matchedSites.length;
+
+    if (matchedSites.length === neededBeacons) {
+      // All remaining unfound sites matched! Victory!
       isGameOverRef.current = true;
       playSyntheticRadarTone('win');
       playSuccess();
+
+      const earnedBeaconBonus = beaconBonus + matchedSites.length * 100;
+      setBeaconBonus(earnedBeaconBonus);
 
       // Reveal all 3 in the grid
       const newGrid = grid.map((rowArr, ri) =>
@@ -262,10 +223,10 @@ export default function EarthImpactTriangulation() {
       setGrid(newGrid);
       setSites(sites.map((s) => ({ ...s, found: true })));
 
-      const baseScore = 650 + scansRemaining * 60 + 300;
+      const baseScore = 650 + scansRemaining * 60 + earnedBeaconBonus;
       const earnedScore = isTimed ? Math.min(1250, Math.round(baseScore * 1.3)) : Math.min(1100, baseScore);
 
-      setLastTelemetry('🎯 PERFECT TRIANGULATION! All 3 kinetic bolide sites verified by evacuation array! Commencing recovery (+300 Precision Pts).');
+      setLastTelemetry(`🎯 PERFECT TRIANGULATION! All 3 kinetic bolide sites verified by evacuation array! Commencing recovery (+${earnedBeaconBonus} Precision Pts).`);
 
       setTimeout(() => {
         dispatch({
@@ -301,21 +262,21 @@ export default function EarthImpactTriangulation() {
     const isHardOrTimed = isTimed || state.difficulty === 'pioneer';
     if (nextScans <= 0 || isHardOrTimed) {
       isGameOverRef.current = true;
-      setLastTelemetry(`💥 TRIANGULATION FAILED — ${matchedSites.length}/3 SITES MATCHED (-2 SCANS)! ${isHardOrTimed && nextScans > 0 ? 'Strict operational protocol collapsed.' : 'Scan budget depleted.'} Mission aborted.`);
-      const partialScore = matchedSites.length * 100;
+      setLastTelemetry(`💥 TRIANGULATION FAILED — ${totalMatched}/3 SITES MATCHED (-2 SCANS)! ${isHardOrTimed && nextScans > 0 ? 'Strict operational protocol collapsed.' : 'Scan budget depleted.'} Mission aborted.`);
+      const partialScore = totalMatched * 100;
       setTimeout(() => {
         dispatch({
           type: 'COMPLETE_MINIGAME',
           victory: false,
           score: partialScore,
           solsCompleted: 15,
-          summaryLog: `Orbital satellite scan budget depleted by false evacuation beacon triangulation. ${3 - matchedSites.length} bolide fragment(s) remained uncontained. Evacuation window expired.`,
+          summaryLog: `Orbital satellite scan budget depleted by false evacuation beacon triangulation. ${3 - totalMatched} bolide fragment(s) remained uncontained. Evacuation window expired.`,
         });
       }, 700);
       return;
     }
 
-    setLastTelemetry(`⚠️ TRIANGULATION FAILED — ${matchedSites.length}/3 SITES MATCHED (-2 SCANS)! ${wrongBeacons.length} false beacon(s) cleared.`);
+    setLastTelemetry(`⚠️ TRIANGULATION FAILED — ${totalMatched}/3 SITES MATCHED (-2 SCANS)! ${wrongBeacons.length} false beacon(s) cleared.`);
   };
 
   // Handle cell click in Scan or Beacon mode
@@ -337,7 +298,7 @@ export default function EarthImpactTriangulation() {
           })
         );
         setGrid(newGrid);
-        setLastTelemetry(`🚨 Evacuation Beacon recalled from ${coordStr} (${beaconCount - 1}/3 active).`);
+        setLastTelemetry(`🚨 Evacuation Beacon recalled from ${coordStr} (${beaconCount - 1}/${neededBeacons} active).`);
         return;
       }
 
@@ -347,11 +308,11 @@ export default function EarthImpactTriangulation() {
         return;
       }
 
-      // 3. Strict 3-beacon cap: if already 3, do not place 4th and show warning
-      if (beaconCount >= 3) {
+      // 3. Strict remaining-site beacon cap: cannot exceed neededBeacons (3 - foundCount)
+      if (beaconCount >= neededBeacons) {
         playSyntheticRadarTone('error');
         playAlert(1);
-        setLastTelemetry(`⚠️ MAX 3 BEACONS DEPLOYED — Recall an existing beacon to re-assign coordinates.`);
+        setLastTelemetry(`⚠️ MAX ${neededBeacons} BEACON${neededBeacons === 1 ? '' : 'S'} DEPLOYED — Recall an existing beacon to re-assign coordinates.`);
         return;
       }
 
@@ -368,10 +329,10 @@ export default function EarthImpactTriangulation() {
       setGrid(newGrid);
       const newCount = beaconCount + 1;
       setLastTelemetry(
-        `🚨 Evacuation Beacon deployed at ${coordStr} (${newCount}/3 active). ${
-          newCount === 3
+        `🚨 Evacuation Beacon deployed at ${coordStr} (${newCount}/${neededBeacons} active). ${
+          newCount === neededBeacons
             ? 'Triad complete! Click "LOCK IN & EVACUATE (3/3)" to verify.'
-            : 'Deploy 3 beacons to triangulate coordinates.'
+            : `Deploy ${neededBeacons - newCount} more beacon(s) to triangulate remaining coordinates.`
         }`
       );
       return;
@@ -615,7 +576,7 @@ export default function EarthImpactTriangulation() {
                 : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
             }`}
           >
-            <span>🚨</span> Evacuation Beacon ({beaconCount}/3)
+            <span>🚨</span> Evacuation Beacon ({beaconCount}/{neededBeacons})
           </button>
         </div>
 
@@ -632,29 +593,29 @@ export default function EarthImpactTriangulation() {
         <div className="flex items-center gap-2 text-xs">
           <span className="text-amber-400 font-bold font-mono">🚨 EVACUATION TRIAD:</span>
           <span className="text-starlight/80 font-mono">
-            {beaconCount === 3 ? (
-              <span className="text-emerald-400 font-bold">3/3 Beacons Deployed — Ready to verify!</span>
+            {canLockIn ? (
+              <span className="text-emerald-400 font-bold">{foundCount + beaconCount}/3 Sites Covered — Ready to verify!</span>
             ) : (
-              <span>{beaconCount}/3 Deployed (Place 3 beacons to triangulate)</span>
+              <span>{beaconCount}/{neededBeacons} Beacons Deployed ({foundCount} Radar-Locked)</span>
             )}
           </span>
         </div>
         <button
           type="button"
           onClick={handleLockInAndEvacuate}
-          disabled={beaconCount !== 3 || isGameOverRef.current}
+          disabled={!canLockIn}
           className={`
             px-4 py-2 rounded-xl font-heading font-black text-xs uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer
             ${
-              beaconCount === 3
+              canLockIn
                 ? 'bg-gradient-to-r from-amber-400 via-amber-300 to-emerald-400 text-slate-950 shadow-[0_0_20px_rgba(251,191,36,0.6)] animate-pulse hover:scale-105 active:scale-95'
                 : 'bg-slate-800 text-slate-500 border border-slate-700/60 cursor-not-allowed opacity-60'
             }
           `}
-          title={beaconCount === 3 ? 'Verify all 3 evacuation beacon coordinates' : 'Deploy all 3 beacons first'}
+          title={canLockIn ? 'Verify evacuation beacon coordinates for remaining impact sites' : `Deploy ${neededBeacons} beacon(s) for remaining unfound sites`}
         >
           <span>🚀</span>
-          <span>LOCK IN &amp; EVACUATE ({beaconCount}/3)</span>
+          <span>LOCK IN &amp; EVACUATE ({foundCount + beaconCount}/3)</span>
         </button>
       </div>
 
