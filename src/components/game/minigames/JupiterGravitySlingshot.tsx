@@ -2,7 +2,7 @@
 
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { useGame } from '../GameProvider';
-import { useSound } from '@/lib/sound';
+import { useSound, playTone } from '@/lib/sound';
 
 interface ScienceRing {
   id: number;
@@ -71,68 +71,17 @@ export default function JupiterGravitySlingshot() {
   const particlesRef = useRef<Particle[]>([]);
   const nextEntityIdRef = useRef<number>(1);
 
-  // Web Audio synth
+  // Web Audio synth via shared AudioContext
   const playThrusterSound = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(160, now);
-      osc.frequency.exponentialRampToValueAtTime(80, now + 0.15);
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.15);
-      osc.start(now);
-      osc.stop(now + 0.15);
-    } catch {}
+    playTone(160, 80, 0.15, 'sawtooth', 0.18);
   }, []);
 
   const playChimeSound = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(784, now);
-      osc.frequency.setValueAtTime(1046.5, now + 0.08);
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.2);
-      osc.start(now);
-      osc.stop(now + 0.2);
-    } catch {}
+    playTone(784, 1046.5, 0.2, 'sine', 0.18);
   }, []);
 
   const playRadiationSound = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'square';
-      osc.frequency.setValueAtTime(120, now);
-      osc.frequency.setValueAtTime(360, now + 0.05);
-      gain.gain.setValueAtTime(0.25, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.18);
-      osc.start(now);
-      osc.stop(now + 0.18);
-    } catch {}
+    playTone(120, 360, 0.18, 'square', 0.22);
   }, []);
 
   const finishGame = useCallback((victory: boolean) => {
@@ -158,20 +107,21 @@ export default function JupiterGravitySlingshot() {
     }, 600);
   }, [dispatch, isTimed]);
 
-  // Click / Space perijove burn: toggles between high altitude & tight low perijove skim
+  // Click / Space / ArrowUp perijove burn: toggles between high altitude & tight low perijove skim
   const handleThrusterBurn = useCallback(() => {
     if (gameState !== 'playing' || isGameOverRef.current) return;
     playThrusterSound();
 
     const p = probeRef.current;
+    const speedScale = isTimed ? 1.4 : 1.0;
     if (p.baseRadius > 95) {
       // Pull inward for high science perijove dive
       p.baseRadius = 82;
-      p.angularVelocity = 0.045;
+      p.angularVelocity = 0.045 * speedScale;
     } else {
       // Burn outward away from radiation
       p.baseRadius = 125;
-      p.angularVelocity = 0.030;
+      p.angularVelocity = 0.030 * speedScale;
     }
 
     // Burn particles
@@ -192,7 +142,19 @@ export default function JupiterGravitySlingshot() {
         size: Math.random() * 3 + 1,
       });
     }
-  }, [playThrusterSound]);
+  }, [playThrusterSound, gameState, isTimed]);
+
+  // Keyboard support (Space / ArrowUp) matching briefing instructions
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.code === 'Space' || e.code === 'ArrowUp') {
+        e.preventDefault();
+        handleThrusterBurn();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [handleThrusterBurn]);
 
   // Populate science data nodes on orbit track
   useEffect(() => {
