@@ -60,6 +60,16 @@ export interface OperationRollResult {
   logDescription: string;
 }
 
+// ── Deterministic FNV-1a 32-bit String Hash ──────────────────
+export function fnv1aHash(str: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
 // ── Deterministic Seeded PRNG (Mulberry32) ───────────────────
 export function createSeededRng(seed: number): () => number {
   let s = Math.floor(Math.abs(seed)) >>> 0;
@@ -674,12 +684,12 @@ export function resolveOperation(
     powerCostDiscount = Math.round(card.resourceCosts.power * ((pet?.perkValue || 25) / 100));
   }
 
-  // 5. Deterministic Risk Roll (Mulberry32)
+  // 5. Deterministic Risk Roll (Mulberry32 with FNV-1a operationId hash)
   const baseSeed =
     rngSeed !== undefined
       ? rngSeed
       : state.tournamentRngSeed || state.weatherSeed || 991823;
-  const rollSeed = Math.abs(baseSeed + state.sol * 3889 + operationId.length * 719);
+  const rollSeed = (Math.abs(baseSeed) + state.sol * 3889 + fnv1aHash(operationId)) >>> 0;
   const rng = createSeededRng(rollSeed);
   const rollValue = Math.round(rng() * 100);
 
