@@ -2,7 +2,7 @@
 
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { useGame } from '../GameProvider';
-import { useSound } from '@/lib/sound';
+import { useSound, playTone } from '@/lib/sound';
 
 interface Meteor {
   id: number;
@@ -76,7 +76,9 @@ export default function MercuryMeteorDefense() {
   const [shield, setShield] = useState<number>(() => (hasAegisHullMatrix ? 135 : 100));
   const [score, setScore] = useState<number>(0);
   const [wave, setWave] = useState<number>(1);
-  const [waveTimeRemaining, setWaveTimeRemaining] = useState<number>(() => ((isTimed ? 10 : 15) + (hasChronoStabilizer ? 10 : 0)));
+  // Chrono-Stabilizer reduces wave defense duration (surviving shorter is a buff in wave defense)
+  const waveDurationSec = Math.max(5, (isTimed ? 10 : 15) - (hasChronoStabilizer ? 5 : 0));
+  const [waveTimeRemaining, setWaveTimeRemaining] = useState<number>(() => waveDurationSec);
   const [combo, setCombo] = useState<number>(1);
   const [interceptorsFired, setInterceptorsFired] = useState<number>(0);
   const [meteorsDestroyed, setMeteorsDestroyed] = useState<number>(0);
@@ -98,70 +100,17 @@ export default function MercuryMeteorDefense() {
   const nextEntityIdRef = useRef<number>(1);
   const mousePosRef = useRef<{ x: number; y: number }>({ x: 300, y: 150 });
 
-  // Web Audio synth
+  // Web Audio synth via shared AudioContext
   const playLaserSound = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(1200, now);
-      osc.frequency.exponentialRampToValueAtTime(150, now + 0.12);
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.12);
-      osc.start(now);
-      osc.stop(now + 0.12);
-    } catch {}
+    playTone(1200, 150, 0.12, 'sawtooth', 0.18);
   }, []);
 
   const playExplosionSound = useCallback((multi = 1) => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      // Low rumble
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(multi > 1 ? 90 : 130, now);
-      osc.frequency.linearRampToValueAtTime(30, now + 0.25);
-      gain.gain.setValueAtTime(0.35, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.25);
-      osc.start(now);
-      osc.stop(now + 0.25);
-    } catch {}
+    playTone(multi > 1 ? 90 : 130, 30, 0.25, 'triangle', 0.28);
   }, []);
 
   const playShieldDamageSound = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(200, now);
-      osc.frequency.setValueAtTime(100, now + 0.1);
-      osc.frequency.setValueAtTime(60, now + 0.2);
-      gain.gain.setValueAtTime(0.4, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.3);
-      osc.start(now);
-      osc.stop(now + 0.3);
-    } catch {}
+    playTone(200, 60, 0.28, 'sawtooth', 0.3);
   }, []);
 
   // End game cleanly
@@ -261,7 +210,7 @@ export default function MercuryMeteorDefense() {
               scale: 1.5,
             });
 
-            return isTimed ? 10 : 15;
+            return waveDurationSec;
           }
         }
         return prev - 1;
@@ -269,7 +218,7 @@ export default function MercuryMeteorDefense() {
     }, 1000);
 
     return () => clearInterval(waveTimer);
-  }, [finishGame, playSuccess, isTimed, gameState]);
+  }, [finishGame, playSuccess, waveDurationSec, gameState]);
 
   // Main 60fps Game Loop
   useEffect(() => {
