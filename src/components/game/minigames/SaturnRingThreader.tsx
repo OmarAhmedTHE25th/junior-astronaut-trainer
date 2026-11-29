@@ -55,6 +55,8 @@ export default function SaturnRingThreader() {
   const shieldRef = useRef<number>(hasAegisHullMatrix ? 135 : 100);
   const scoreRef = useRef<number>(0);
   const timeRemainingRef = useRef<number>((isTimed ? 30 : 45) + (hasChronoStabilizer ? 10 : 0));
+  const spawnTimerRef = useRef<number>(0);
+  const scoreTimerRef = useRef<number>(0);
   const isGameOverRef = useRef<boolean>(false);
 
   // Probe horizontal position & target
@@ -158,8 +160,6 @@ export default function SaturnRingThreader() {
     if (!ctx) return;
 
     let animId: number;
-    let spawnTimer = 0;
-    let scoreTimer = 0;
 
     const gameLoop = () => {
       const W = canvas.width;
@@ -195,18 +195,22 @@ export default function SaturnRingThreader() {
       const probeY = H - 55;
 
       // Passive score accrual
-      scoreTimer++;
-      if (scoreTimer >= 12 && !isGameOverRef.current && gameState === 'playing') {
-        scoreTimer = 0;
-        scoreRef.current += 3;
-        setScore(scoreRef.current);
+      if (!isGameOverRef.current && gameState === 'playing') {
+        scoreTimerRef.current++;
+        if (scoreTimerRef.current >= 12) {
+          scoreTimerRef.current = 0;
+          scoreRef.current += 3;
+          setScore(scoreRef.current);
+        }
       }
 
       // ── 3. Spawn Ring Boulders & Enceladus Plumes ──
       const isFinalStretch = timeRemainingRef.current <= 15;
-      spawnTimer += isFinalStretch ? 2 : 1;
-      if (spawnTimer >= 20 && !isGameOverRef.current && gameState === 'playing') {
-        spawnTimer = 0;
+      if (!isGameOverRef.current && gameState === 'playing') {
+        spawnTimerRef.current += isFinalStretch ? 2 : 1;
+      }
+      if (spawnTimerRef.current >= 20 && !isGameOverRef.current && gameState === 'playing') {
+        spawnTimerRef.current = 0;
 
         // Ice/rock boulders in ring-plane
         const gapSafeCenter = Math.random() * (W - 140) + 70;

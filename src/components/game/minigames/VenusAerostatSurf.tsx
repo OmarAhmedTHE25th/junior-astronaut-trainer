@@ -52,6 +52,8 @@ export default function VenusAerostatSurf() {
   const hullRef = useRef<number>(hasAegisHullMatrix ? 135 : 100);
   const scoreRef = useRef<number>(0);
   const timeRemainingRef = useRef<number>((isTimed ? 30 : 45) + (hasChronoStabilizer ? 10 : 0));
+  const spawnTimerRef = useRef<number>(0);
+  const scoreTickTimerRef = useRef<number>(0);
   const isPressingRef = useRef<boolean>(false);
   const isGameOverRef = useRef<boolean>(false);
 
@@ -162,8 +164,6 @@ export default function VenusAerostatSurf() {
     if (!ctx) return;
 
     let animId: number;
-    let spawnTimer = 0;
-    let scoreTickTimer = 0;
 
     const gameLoop = () => {
       const W = canvas.width;
@@ -246,9 +246,9 @@ export default function VenusAerostatSurf() {
         }
 
         // Passive score for smooth flying
-        scoreTickTimer++;
-        if (scoreTickTimer >= 15) {
-          scoreTickTimer = 0;
+        scoreTickTimerRef.current++;
+        if (scoreTickTimerRef.current >= 15) {
+          scoreTickTimerRef.current = 0;
           scoreRef.current += 3;
           setScore(scoreRef.current);
         }
@@ -256,9 +256,11 @@ export default function VenusAerostatSurf() {
 
       // ── 4. Spawn Obstacles & Telemetry Orbs ──
       const isFinalStretch = timeRemainingRef.current <= 15;
-      spawnTimer += isFinalStretch ? 2 : 1;
-      if (spawnTimer >= 36 && !isGameOverRef.current && gameState === 'playing') {
-        spawnTimer = 0;
+      if (!isGameOverRef.current && gameState === 'playing') {
+        spawnTimerRef.current += isFinalStretch ? 2 : 1;
+      }
+      if (spawnTimerRef.current >= 36 && !isGameOverRef.current && gameState === 'playing') {
+        spawnTimerRef.current = 0;
 
         // Acid Cloud
         const cloudY = Math.random() * (H - 60) + 30;

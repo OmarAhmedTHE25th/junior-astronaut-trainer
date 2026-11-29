@@ -53,6 +53,8 @@ export default function NeptuneJetstreamRunner() {
   const shieldRef = useRef<number>(hasAegisHullMatrix ? 135 : 100);
   const scoreRef = useRef<number>(0);
   const timeRemainingRef = useRef<number>((isTimed ? 30 : 45) + (hasChronoStabilizer ? 10 : 0));
+  const spawnTimerRef = useRef<number>(0);
+  const speedBonusTimerRef = useRef<number>(0);
   const activeLaneRef = useRef<number>(1);
   const isGameOverRef = useRef<boolean>(false);
 
@@ -144,8 +146,6 @@ export default function NeptuneJetstreamRunner() {
     if (!ctx) return;
 
     let animId: number;
-    let spawnTimer = 0;
-    let speedBonusTimer = 0;
 
     const gameLoop = () => {
       const W = canvas.width;
@@ -185,18 +185,22 @@ export default function NeptuneJetstreamRunner() {
       }
 
       // Passive points
-      speedBonusTimer++;
-      if (speedBonusTimer >= 12 && !isGameOverRef.current && gameState === 'playing') {
-        speedBonusTimer = 0;
-        scoreRef.current += 3;
-        setScore(scoreRef.current);
+      if (!isGameOverRef.current && gameState === 'playing') {
+        speedBonusTimerRef.current++;
+        if (speedBonusTimerRef.current >= 12) {
+          speedBonusTimerRef.current = 0;
+          scoreRef.current += 3;
+          setScore(scoreRef.current);
+        }
       }
 
       // ── 2. Spawn Vortexes & Slipstreams ──
       const isFinalStretch = timeRemainingRef.current <= 15;
-      spawnTimer += isFinalStretch ? 2 : 1;
-      if (spawnTimer >= 28 && !isGameOverRef.current && gameState === 'playing') {
-        spawnTimer = 0;
+      if (!isGameOverRef.current && gameState === 'playing') {
+        spawnTimerRef.current += isFinalStretch ? 2 : 1;
+      }
+      if (spawnTimerRef.current >= 28 && !isGameOverRef.current && gameState === 'playing') {
+        spawnTimerRef.current = 0;
 
         // Choose 1-2 random lanes for vortexes
         const chosenLane = Math.floor(Math.random() * LANE_COUNT);
