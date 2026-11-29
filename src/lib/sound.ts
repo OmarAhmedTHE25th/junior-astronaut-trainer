@@ -72,6 +72,40 @@ function getAudioContext(): AudioContext | null {
 
 // ── Sound Synthesizers ───────────────────────────────────────
 
+/**
+ * Shared procedural Web Audio tone helper using the single lazy AudioContext
+ * and respecting the global mute toggle. Prevents hitting the browser's
+ * 6-AudioContext limit across planetary mini-games.
+ */
+export function playTone(
+  freq: number,
+  endFreq?: number,
+  duration = 0.18,
+  type: OscillatorType = 'sine',
+  volume = 0.2
+): void {
+  if (isSoundMuted()) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  try {
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(Math.max(20, freq), now);
+    if (typeof endFreq === 'number' && endFreq > 0 && endFreq !== freq) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
+    }
+    gain.gain.setValueAtTime(Math.max(0.001, volume), now);
+    gain.gain.linearRampToValueAtTime(0.001, now + duration);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + duration + 0.01);
+  } catch {}
+}
+
 /** Crisp high-tech UI blip for buttons & clicks */
 export function playClick(): void {
   if (isSoundMuted()) return;
