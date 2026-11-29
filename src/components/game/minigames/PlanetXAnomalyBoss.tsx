@@ -1,8 +1,8 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useCallback } from 'react';
 import { useGame } from '../GameProvider';
-import { useSound } from '@/lib/sound';
+import { useSound, playTone } from '@/lib/sound';
 
 interface BossIntent {
   title: string;
@@ -74,68 +74,17 @@ export default function PlanetXAnomalyBoss() {
   // Current Phase
   const bossPhase = driveCharge >= 70 ? 3 : driveCharge >= 35 ? 2 : 1;
 
-  // Sound synthesis
+  // Sound synthesis via shared AudioContext
   const playWarpTone = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(220, now);
-      osc.frequency.exponentialRampToValueAtTime(880, now + 0.35);
-      gain.gain.setValueAtTime(0.3, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.4);
-      osc.start(now);
-      osc.stop(now + 0.4);
-    } catch {}
+    playTone(220, 880, 0.38, 'sine', 0.25);
   }, []);
 
   const playShieldHum = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(440, now);
-      osc.frequency.setValueAtTime(554.37, now + 0.15);
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.3);
-      osc.start(now);
-      osc.stop(now + 0.3);
-    } catch {}
+    playTone(440, 554.37, 0.28, 'triangle', 0.18);
   }, []);
 
   const playBossStrikeSound = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(140, now);
-      osc.frequency.linearRampToValueAtTime(30, now + 0.35);
-      gain.gain.setValueAtTime(0.4, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.35);
-      osc.start(now);
-      osc.stop(now + 0.35);
-    } catch {}
+    playTone(140, 30, 0.35, 'sawtooth', 0.3);
   }, []);
 
   // Energy Calculation
@@ -215,14 +164,14 @@ export default function PlanetXAnomalyBoss() {
         return;
       }
 
-      if (isTimed && turn >= 4) {
-        // Blitz turn limit reached
+      if (isTimed && turn >= 5) {
+        // Blitz turn limit reached (5 turns allows 24+24+20+20+18 = 106% Warp Drive)
         dispatch({
           type: 'COMPLETE_MINIGAME',
           victory: false,
           score: newScore,
           solsCompleted: 20,
-          summaryLog: `Emergency reactor overload! 4-turn operational blitz limit reached before Alcubierre drive reached 100%.`,
+          summaryLog: `Emergency reactor overload! 5-turn operational blitz limit reached before Alcubierre drive reached 100%.`,
         });
         return;
       }
@@ -316,7 +265,7 @@ export default function PlanetXAnomalyBoss() {
             <div className="px-2.5 py-1.5 rounded-xl bg-rose-950/80 border border-rose-500/50 text-center animate-pulse">
               <span className="text-[9px] uppercase tracking-wider text-rose-300 block">Blitz Limit</span>
               <span className="text-xl font-black text-rose-400 tabular-nums">
-                Turn {turn}/4
+                Turn {turn}/5
               </span>
             </div>
           )}
