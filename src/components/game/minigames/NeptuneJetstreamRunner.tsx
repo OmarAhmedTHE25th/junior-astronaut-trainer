@@ -2,7 +2,7 @@
 
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { useGame } from '../GameProvider';
-import { useSound } from '@/lib/sound';
+import { useSound, playTone } from '@/lib/sound';
 
 interface DarkSpotVortex {
   id: number;
@@ -52,6 +52,7 @@ export default function NeptuneJetstreamRunner() {
 
   const shieldRef = useRef<number>(hasAegisHullMatrix ? 135 : 100);
   const scoreRef = useRef<number>(0);
+  const timeRemainingRef = useRef<number>((isTimed ? 30 : 45) + (hasChronoStabilizer ? 10 : 0));
   const activeLaneRef = useRef<number>(1);
   const isGameOverRef = useRef<boolean>(false);
 
@@ -60,47 +61,13 @@ export default function NeptuneJetstreamRunner() {
   const particlesRef = useRef<Particle[]>([]);
   const nextEntityIdRef = useRef<number>(1);
 
-  // Sound synthesis
+  // Sound synthesis via shared AudioContext
   const playVortexHitSound = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(180, now);
-      osc.frequency.exponentialRampToValueAtTime(40, now + 0.22);
-      gain.gain.setValueAtTime(0.3, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.22);
-      osc.start(now);
-      osc.stop(now + 0.22);
-    } catch {}
+    playTone(180, 40, 0.22, 'sawtooth', 0.25);
   }, []);
 
   const playSlipstreamWhoosh = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(440, now);
-      osc.frequency.setValueAtTime(880, now + 0.1);
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.2);
-      osc.start(now);
-      osc.stop(now + 0.2);
-    } catch {}
+    playTone(440, 880, 0.2, 'sine', 0.18);
   }, []);
 
   const finishGame = useCallback((victory: boolean) => {
@@ -156,12 +123,13 @@ export default function NeptuneJetstreamRunner() {
       if (isGameOverRef.current) return;
 
       setTimeRemaining((prev) => {
+        const next = prev <= 1 ? 0 : prev - 1;
+        timeRemainingRef.current = next;
         if (prev <= 1) {
           playSuccess();
           finishGame(true);
-          return 0;
         }
-        return prev - 1;
+        return next;
       });
     }, 1000);
 
@@ -225,7 +193,7 @@ export default function NeptuneJetstreamRunner() {
       }
 
       // ── 2. Spawn Vortexes & Slipstreams ──
-      const isFinalStretch = timeRemaining <= 15;
+      const isFinalStretch = timeRemainingRef.current <= 15;
       spawnTimer += isFinalStretch ? 2 : 1;
       if (spawnTimer >= 28 && !isGameOverRef.current && gameState === 'playing') {
         spawnTimer = 0;
@@ -427,7 +395,7 @@ export default function NeptuneJetstreamRunner() {
 
     animId = requestAnimationFrame(gameLoop);
     return () => cancelAnimationFrame(animId);
-  }, [finishGame, playAlert, playSlipstreamWhoosh, playVortexHitSound, gameState, timeRemaining]);
+  }, [finishGame, playAlert, playSlipstreamWhoosh, playVortexHitSound, gameState, hasQuantumScanner]);
 
   return (
     <div className="relative w-full max-w-4xl mx-auto flex flex-col items-center gap-3 p-3 sm:p-5 rounded-3xl bg-[#04081c]/95 border-2 border-blue-500/50 shadow-[0_0_40px_rgba(59,130,246,0.25)] text-white font-mono animate-slide-up select-none overflow-hidden">
@@ -458,7 +426,7 @@ export default function NeptuneJetstreamRunner() {
               <div className="p-3 rounded-xl bg-black/50 border border-white/10 space-y-1">
                 <span className="font-mono font-bold text-cyan-400 block">🕹️ CONTROLS:</span>
                 <span className="text-starlight/90 leading-snug block">
-                  Press Up/Down Arrow keys, W/S keys, or click/tap the lane selector buttons on the right to shift jetstream altitude lanes.
+                  Press Up/Down Arrow keys, W/S keys, or click/tap the lane selector buttons below the viewport to shift jetstream altitude lanes.
                 </span>
               </div>
 
@@ -585,7 +553,7 @@ export default function NeptuneJetstreamRunner() {
         <div className="absolute top-2 left-3 pointer-events-none text-[10px] text-white/60 font-mono flex items-center gap-3">
           <span>🌀 DODGE GREAT DARK SPOT VORTEX CELLS</span>
           <span>•</span>
-          <span className="text-cyan-300 font-bold">⚡ RIDE 2,100 KM/H SLIPSTREAMS (+300 PTS)</span>
+          <span className="text-cyan-300 font-bold">⚡ RIDE 2,100 KM/H SLIPSTREAMS (+60 PTS)</span>
         </div>
       </div>
 
