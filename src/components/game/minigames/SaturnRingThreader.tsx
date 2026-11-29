@@ -2,7 +2,7 @@
 
 import React, { useRef, useEffect, useState, useCallback } from 'react';
 import { useGame } from '../GameProvider';
-import { useSound } from '@/lib/sound';
+import { useSound, playTone } from '@/lib/sound';
 
 interface RingBoulder {
   id: number;
@@ -51,8 +51,10 @@ export default function SaturnRingThreader() {
   const [timeRemaining, setTimeRemaining] = useState<number>(() => (isTimed ? 30 : 45) + (hasChronoStabilizer ? 10 : 0));
   const [geysersSkimmed, setGeysersSkimmed] = useState<number>(0);
 
+  const maxShieldRef = useRef<number>(hasAegisHullMatrix ? 135 : 100);
   const shieldRef = useRef<number>(hasAegisHullMatrix ? 135 : 100);
   const scoreRef = useRef<number>(0);
+  const timeRemainingRef = useRef<number>((isTimed ? 30 : 45) + (hasChronoStabilizer ? 10 : 0));
   const isGameOverRef = useRef<boolean>(false);
 
   // Probe horizontal position & target
@@ -63,47 +65,13 @@ export default function SaturnRingThreader() {
   const particlesRef = useRef<Particle[]>([]);
   const nextEntityIdRef = useRef<number>(1);
 
-  // Sound synthesis
+  // Sound synthesis via shared AudioContext
   const playIceImpactSound = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(380, now);
-      osc.frequency.exponentialRampToValueAtTime(60, now + 0.18);
-      gain.gain.setValueAtTime(0.3, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.18);
-      osc.start(now);
-      osc.stop(now + 0.18);
-    } catch {}
+    playTone(380, 60, 0.18, 'sawtooth', 0.25);
   }, []);
 
   const playGeyserBoostSound = useCallback(() => {
-    if (typeof window === 'undefined') return;
-    try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtx) return;
-      const ctx = new AudioCtx();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      const now = ctx.currentTime;
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(659.25, now);
-      osc.frequency.setValueAtTime(987.77, now + 0.1);
-      gain.gain.setValueAtTime(0.2, now);
-      gain.gain.linearRampToValueAtTime(0.01, now + 0.25);
-      osc.start(now);
-      osc.stop(now + 0.25);
-    } catch {}
+    playTone(659.25, 987.77, 0.22, 'sine', 0.18);
   }, []);
 
   const finishGame = useCallback((victory: boolean) => {
@@ -169,12 +137,13 @@ export default function SaturnRingThreader() {
       if (isGameOverRef.current) return;
 
       setTimeRemaining((prev) => {
+        const next = prev <= 1 ? 0 : prev - 1;
+        timeRemainingRef.current = next;
         if (prev <= 1) {
           playSuccess();
           finishGame(true);
-          return 0;
         }
-        return prev - 1;
+        return next;
       });
     }, 1000);
 
@@ -234,7 +203,7 @@ export default function SaturnRingThreader() {
       }
 
       // ── 3. Spawn Ring Boulders & Enceladus Plumes ──
-      const isFinalStretch = timeRemaining <= 15;
+      const isFinalStretch = timeRemainingRef.current <= 15;
       spawnTimer += isFinalStretch ? 2 : 1;
       if (spawnTimer >= 20 && !isGameOverRef.current && gameState === 'playing') {
         spawnTimer = 0;
@@ -295,7 +264,7 @@ export default function SaturnRingThreader() {
         // Skim check
         if (pl.active && Math.hypot(pl.x - probe.x, pl.y - probeY) < pl.width + 12) {
           pl.active = false;
-          shieldRef.current = Math.min(100, shieldRef.current + 12);
+          shieldRef.current = Math.min(maxShieldRef.current, shieldRef.current + 12);
           setShield(Math.round(shieldRef.current));
           scoreRef.current += 60;
           setScore(scoreRef.current);
@@ -451,7 +420,7 @@ export default function SaturnRingThreader() {
 
     animId = requestAnimationFrame(gameLoop);
     return () => cancelAnimationFrame(animId);
-  }, [finishGame, playAlert, playGeyserBoostSound, playIceImpactSound, gameState, timeRemaining]);
+  }, [finishGame, playAlert, playGeyserBoostSound, playIceImpactSound, gameState, hasQuantumScanner]);
 
   return (
     <div className="relative w-full max-w-4xl mx-auto flex flex-col items-center gap-3 p-3 sm:p-5 rounded-3xl bg-[#080b18]/95 border-2 border-cyan-500/50 shadow-[0_0_40px_rgba(6,182,212,0.25)] text-white font-mono animate-slide-up select-none overflow-hidden">
@@ -475,7 +444,7 @@ export default function SaturnRingThreader() {
               <div className="p-3 rounded-xl bg-black/50 border border-white/10 space-y-1">
                 <span className="font-mono font-bold text-amber-400 block">🎯 OBJECTIVE:</span>
                 <span className="text-starlight/90 leading-snug block">
-                  Thread through the high-density Cassini Division ring plane for 40 seconds, avoiding water-ice boulders and skimming Enceladus plumes to recharge shields.
+                  Thread through the high-density Cassini Division ring plane for {isTimed ? '30 seconds' : '45 seconds'}, avoiding water-ice boulders and skimming Enceladus plumes to recharge shields.
                 </span>
               </div>
 
